@@ -2,6 +2,8 @@
 
 Production-oriented attribute-driven HTTP endpoints for ASP.NET Core Minimal APIs.
 
+Targets `net10.0` and `net11.0`.
+
 ## Design
 
 DynamicHttp performs discovery and expression/delegate compilation once during startup. The request path uses the already-built endpoint metadata and compiled invokers.

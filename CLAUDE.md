@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-DynamicHttp is a single NuGet library (`net10.0`) providing attribute-driven ASP.NET Core Minimal API endpoints. The repo root contains the library; `tests/` and `Sample/` are separate projects.
+DynamicHttp is a single NuGet library (`net10.0` and `net11.0`) providing attribute-driven ASP.NET Core Minimal API endpoints. The repo root contains the library; `tests/` and `Sample/` are separate projects.
 
 ## Commands
 
