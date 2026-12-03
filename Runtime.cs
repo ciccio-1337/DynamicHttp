@@ -31,6 +31,8 @@ public sealed class DynamicHttpRegistry
 
     internal IReadOnlyList<EndpointDefinition> Definitions => _definitions.Value;
 
+    internal ILogger? Logger => _logger;
+
     internal bool RequireAuthorizationByDefault => _options.RequireAuthorizationByDefault;
 
     internal bool RequireAntiforgeryByDefault => _options.RequireAntiforgeryByDefault;
@@ -81,6 +83,23 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                 "UseAuthentication() is still required to populate HttpContext.User.");
         }
 
+        if (hasAuthorizationMetadata)
+        {
+            // PolicyEvaluator.AuthenticateAsync calls HttpContext.AuthenticateAsync, so authorized
+            // endpoints need authentication services even when the application uses a custom
+            // middleware to populate HttpContext.User. Without this check every protected request
+            // would fail with an InvalidOperationException at request time.
+            if (endpoints.ServiceProvider.GetService<IAuthenticationService>() is null)
+            {
+                throw new DynamicHttpConfigurationException(
+                    "DynamicHttp configuration error: endpoints that require authorization need " +
+                    "AddAuthentication() (with at least one scheme). DynamicHttp enforces " +
+                    "authorization itself, so this fails at startup instead of at request time.");
+            }
+
+            ValidateAuthenticationSchemes(endpoints.ServiceProvider, registry.Definitions);
+        }
+
         bool requireAntiforgeryByDefault = registry.RequireAntiforgeryByDefault;
 
         if (!registry.RequireAntiforgeryByDefaultSet &&
@@ -104,11 +123,17 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                 [definition.HttpMethod],
                 async (HttpContext context) =>
                 {
-                    var logger = context.RequestServices
-                        .GetRequiredService<ILoggerFactory>()
-                        .CreateLogger("DynamicHttp");
+                    // The registry already owns a logger created from the application factory;
+                    // resolving it here would repeat the lookup on every request. Fall back only
+                    // when the registry was built without an ILoggerFactory.
+                    ILogger logger = registry.Logger ??
+                        context.RequestServices
+                            .GetRequiredService<ILoggerFactory>()
+                            .CreateLogger("DynamicHttp");
 
-                    Stopwatch stopwatch = Stopwatch.StartNew();
+                    Stopwatch? stopwatch = logger.IsEnabled(LogLevel.Debug)
+                        ? Stopwatch.StartNew()
+                        : null;
 
                     try
                     {
@@ -184,7 +209,7 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                     }
                     finally
                     {
-                        if (logger.IsEnabled(LogLevel.Debug))
+                        if (stopwatch is not null)
                         {
                             logger.LogDebug("DynamicHttp {HttpMethod} {Route} completed in {ElapsedMs} ms",
                                 definition.HttpMethod,
@@ -258,21 +283,13 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
             return true;
         }
 
-        IAuthorizationPolicyProvider policyProvider = context.RequestServices
-            .GetRequiredService<IAuthorizationPolicyProvider>();
-
-        IReadOnlyList<IAuthorizeData> authorizeData =
-            endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>();
-        IReadOnlyList<AuthorizationPolicy> policies =
-            endpoint.Metadata.GetOrderedMetadata<AuthorizationPolicy>();
-
-        AuthorizationPolicy? policy = authorizeData.Count == 0 && policies.Count == 0
-            ? await policyProvider.GetFallbackPolicyAsync()
-            : await AuthorizationPolicy.CombineAsync(policyProvider, authorizeData, policies);
+        AuthorizationPolicy? policy = await GetPolicyAsync(context.RequestServices, endpoint);
 
         if (policy is null)
         {
-            // No authorize metadata and no fallback policy: anonymous access is intentional.
+            // No authorize metadata, no provider and no fallback policy: anonymous access is
+            // intentional. Resolving the policy provider is deferred until metadata requires it,
+            // so applications that never use authorization do not need AddAuthorization().
             return true;
         }
 
@@ -290,6 +307,92 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
 
         return false;
     }
+
+    private static readonly ConditionalWeakTable<Endpoint, Lazy<Task<AuthorizationPolicy?>>> EndpointPolicies = new();
+
+    /// <summary>
+    /// Resolves the endpoint's effective policy once when the registered provider allows caching
+    /// (the default provider does). Providers that do not allow caching keep the previous
+    /// per-request resolution so dynamic policies continue to work.
+    /// </summary>
+    private static Task<AuthorizationPolicy?> GetPolicyAsync(IServiceProvider services, Endpoint endpoint)
+    {
+        IAuthorizationPolicyProvider? policyProvider = services.GetService<IAuthorizationPolicyProvider>();
+
+        if (policyProvider is null)
+        {
+            return ResolvePolicyAsync(null, endpoint);
+        }
+
+        if (!policyProvider.AllowsCachingPolicies)
+        {
+            return ResolvePolicyAsync(policyProvider, endpoint);
+        }
+
+        Lazy<Task<AuthorizationPolicy?>> lazy = EndpointPolicies.GetValue(
+            endpoint,
+            _ => new Lazy<Task<AuthorizationPolicy?>>(
+                () => ResolvePolicyAsync(policyProvider, endpoint),
+                LazyThreadSafetyMode.ExecutionAndPublication));
+
+        return lazy.Value;
+    }
+
+    private static async Task<AuthorizationPolicy?> ResolvePolicyAsync(
+        IAuthorizationPolicyProvider? policyProvider, Endpoint endpoint)
+    {
+        IReadOnlyList<IAuthorizeData> authorizeData =
+            endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>();
+        IReadOnlyList<AuthorizationPolicy> policies =
+            endpoint.Metadata.GetOrderedMetadata<AuthorizationPolicy>();
+
+        if (authorizeData.Count == 0 && policies.Count == 0)
+        {
+            return policyProvider is null ? null : await policyProvider.GetFallbackPolicyAsync();
+        }
+
+        if (policyProvider is null)
+        {
+            throw new DynamicHttpConfigurationException(
+                "DynamicHttp configuration error: endpoints that require authorization need " +
+                "AddAuthorization()/AddAuthorizationBuilder(). DynamicHttp enforces authorization " +
+                "itself, so this fails closed instead of allowing anonymous access.");
+        }
+
+        return await AuthorizationPolicy.CombineAsync(policyProvider, authorizeData, policies);
+    }
+
+    /// <summary>
+    /// Validates that every authentication scheme referenced by an authorized endpoint is
+    /// registered, turning a request-time 500 into a startup configuration error.
+    /// </summary>
+    private static void ValidateAuthenticationSchemes(IServiceProvider services,
+        IReadOnlyList<EndpointDefinition> definitions)
+    {
+        IAuthenticationSchemeProvider? schemeProvider =
+            services.GetService<IAuthenticationSchemeProvider>();
+
+        foreach (string scheme in definitions
+            .Where(definition => !definition.AllowAnonymous)
+            .SelectMany(definition => definition.Authorization)
+            .SelectMany(authorization => SplitSchemes(authorization.AuthenticationSchemes))
+            .Distinct(StringComparer.Ordinal))
+        {
+            if (schemeProvider?.GetSchemeAsync(scheme).GetAwaiter().GetResult() is null)
+            {
+                throw new DynamicHttpConfigurationException(
+                    $"DynamicHttp configuration error: authentication scheme '{scheme}' referenced " +
+                    "by an authorized endpoint is not registered. Register it with " +
+                    "AddAuthentication() or remove it from the authorization metadata.");
+            }
+        }
+    }
+
+    private static IEnumerable<string> SplitSchemes(string? schemes) =>
+        string.IsNullOrWhiteSpace(schemes)
+            ? []
+            : schemes.Split([' ', ','],
+                StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     private static async Task ChallengeOrForbidAsync(HttpContext context,
         AuthorizationPolicy policy,

@@ -152,8 +152,11 @@ internal static class DynamicHttpValidation
                     continue;
                 }
 
+                // Constructor parameters conventionally use camelCase while properties use
+                // PascalCase, so match by name case-insensitively. The attribute only counts as
+                // unsupported when the matching property does not carry the same attribute type.
                 PropertyInfo? property = type.GetProperty(parameter.Name!,
-                    BindingFlags.Public | BindingFlags.Instance);
+                    BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
 
                 foreach (ValidationAttribute attribute in attributes)
                 {

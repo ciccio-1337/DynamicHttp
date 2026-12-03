@@ -33,6 +33,34 @@ public sealed class ExceptionHandlerTests
     }
 
     [Fact]
+    public async Task Io_failure_after_client_disconnect_is_rethrown_without_logging()
+    {
+        var provider = new CapturingLoggerProvider();
+        using ILoggerFactory loggerFactory = LoggerFactory.Create(
+            builder => builder.AddProvider(provider));
+
+        using var aborted = new CancellationTokenSource();
+        aborted.Cancel();
+
+        var context = new DefaultHttpContext
+        {
+            RequestServices = new ServiceCollection().AddLogging().BuildServiceProvider(),
+            RequestAborted = aborted.Token
+        };
+        var body = new MemoryStream();
+        context.Response.Body = body;
+
+        var handler = new DynamicHttpExceptionHandler(
+            _ => throw new IOException("connection reset"),
+            loggerFactory.CreateLogger<DynamicHttpExceptionHandler>());
+
+        await Assert.ThrowsAsync<IOException>(() => handler.InvokeAsync(context));
+
+        Assert.Equal(0, body.Length);
+        Assert.DoesNotContain(provider.Records, record => record.Level == LogLevel.Error);
+    }
+
+    [Fact]
     public async Task Unmatched_request_path_is_not_logged()
     {
         var provider = new CapturingLoggerProvider();

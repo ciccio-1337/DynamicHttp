@@ -123,6 +123,27 @@ public sealed class LoggingTests
         Assert.DoesNotContain(provider.Records, r => r.Level == LogLevel.Error);
     }
 
+    [Fact]
+    public async Task Io_failure_after_client_disconnect_is_not_logged_as_an_error()
+    {
+        var provider = new CapturingLoggerProvider();
+        await using WebApplication app = await StartAppAsync(provider);
+        var client = app.GetTestClient();
+
+        try
+        {
+            await client.GetAsync("/api/values/io-abort");
+        }
+        catch (Exception)
+        {
+            // The abort can surface as a connection error on the client.
+        }
+
+        // The exception handler must apply the same client-disconnect predicate as the endpoint
+        // delegate, otherwise the IOException is logged as an unexpected error.
+        Assert.DoesNotContain(provider.Records, r => r.Level == LogLevel.Error);
+    }
+
     private static async Task<WebApplication> StartAppAsync(CapturingLoggerProvider provider)
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
@@ -130,6 +151,7 @@ public sealed class LoggingTests
         builder.Logging.AddProvider(provider);
         builder.Logging.SetMinimumLevel(LogLevel.Debug);
         builder.Services.AddAuthorization();
+        builder.Services.AddTestAuthentication();
         builder.Services.AddDynamicHttp(options =>
             options.ScanAssemblies(typeof(ValuesService).Assembly));
 

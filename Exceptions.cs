@@ -88,9 +88,12 @@ public sealed class DynamicHttpExceptionHandler(RequestDelegate next, ILogger<Dy
         }
         catch (Exception exception)
         {
-            if (exception is OperationCanceledException && context.RequestAborted.IsCancellationRequested)
+            if (DynamicHttpEndpointRouteBuilderExtensions.IsClientDisconnect(
+                exception, context.RequestAborted))
             {
-                // The client went away; there is nothing meaningful to respond or log as an error.
+                // The client went away; there is nothing meaningful to respond or log as an
+                // error. This covers OperationCanceledException and I/O failures such as
+                // IOException/ConnectionResetException, matching the endpoint delegate.
                 throw;
             }
 

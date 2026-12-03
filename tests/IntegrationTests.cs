@@ -6,6 +6,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -25,6 +26,7 @@ public sealed class IntegrationTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.Services.AddAuthorization();
+        builder.Services.AddTestAuthentication();
         builder.Services.AddDynamicHttp(options =>
         {
             options.ScanAssemblies(typeof(ValuesService).Assembly);
@@ -362,6 +364,7 @@ public sealed class IntegrationTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.Services.AddAuthorization();
+        builder.Services.AddTestAuthentication();
         builder.Services.AddDynamicHttp();
         await using WebApplication app = builder.Build();
         app.UseDynamicHttpExceptionHandling();
@@ -571,6 +574,7 @@ public sealed class IntegrationTests
         builder.WebHost.UseTestServer();
         builder.Services.AddAntiforgery();
         builder.Services.AddAuthorization();
+        builder.Services.AddTestAuthentication();
         builder.Services.AddDynamicHttp(options =>
             options.ScanAssemblies(typeof(ValuesService).Assembly));
 
@@ -757,6 +761,7 @@ public sealed class IntegrationTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.Services.AddAuthorization();
+        builder.Services.AddTestAuthentication();
         builder.Services.AddDynamicHttp(options =>
             options.ScanAssemblies(typeof(ValuesService).Assembly));
 
@@ -791,6 +796,7 @@ public sealed class IntegrationTests
         builder.WebHost.UseTestServer();
         builder.Services.AddAntiforgery();
         builder.Services.AddAuthorization();
+        builder.Services.AddTestAuthentication();
         builder.Services.AddDynamicHttp(options =>
             options.ScanAssemblies(typeof(ValuesService).Assembly));
 
@@ -814,6 +820,7 @@ public sealed class IntegrationTests
         builder.WebHost.UseTestServer();
         builder.Services.AddAntiforgery();
         builder.Services.AddAuthorization();
+        builder.Services.AddTestAuthentication();
         builder.Services.AddDynamicHttp(options =>
             options.ScanAssemblies(typeof(ValuesService).Assembly));
 
@@ -1153,7 +1160,9 @@ public sealed class IntegrationTests
         builder.Services.AddAuthorization();
         builder.Services
             .AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
-            .AddCookie();
+            .AddCookie()
+            .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(
+                TestAuthHandler.SchemeName, _ => { });
         builder.Services.AddDynamicHttp(options =>
         {
             options.ScanAssemblies(typeof(ValuesService).Assembly);
@@ -1176,6 +1185,7 @@ public sealed class IntegrationTests
         builder.WebHost.UseTestServer();
         builder.Services.AddAntiforgery();
         builder.Services.AddAuthorization();
+        builder.Services.AddTestAuthentication();
         builder.Services.AddDynamicHttp(options =>
         {
             options.ScanAssemblies(typeof(ValuesService).Assembly);
@@ -1292,6 +1302,13 @@ public sealed class ValuesService
     {
         context.Abort();
         throw new OperationCanceledException(context.RequestAborted);
+    }
+
+    [HttpGet("/io-abort")]
+    public string IoAbort(HttpContext context)
+    {
+        context.Abort();
+        throw new IOException("client disconnected");
     }
 
     [HttpGet("/customtask")]

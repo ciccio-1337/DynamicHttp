@@ -543,6 +543,20 @@ public sealed class DiscoveryTests
     }
 
     [Fact]
+    public void Validation_attribute_on_constructor_parameter_matches_property_case_insensitively()
+    {
+        // C# convention: camelCase constructor parameter, PascalCase property. The property
+        // carries the same attribute, so this is supported and must not be rejected.
+        var method = typeof(ConstructorCaseService)
+            .GetMethod(nameof(ConstructorCaseService.Post))!;
+
+        ParameterDefinition parameter = Assert.Single(
+            DynamicHttpDiscovery.BuildParameters(typeof(ConstructorCaseService), method));
+
+        Assert.True(parameter.RequiresObjectValidation);
+    }
+
+    [Fact]
     public void Antiforgery_attribute_on_interface_method_is_honored()
     {
         var endpoints = DynamicHttpDiscovery.Build([typeof(DiscoveryTests).Assembly]);
@@ -1018,4 +1032,17 @@ public sealed class DiscoveryTests
     }
 
     private sealed record PropertyValidatedRecord([property: Range(1, 10)] int Quantity);
+
+    private sealed class ConstructorCaseService
+    {
+        public string Post([FromBody] ConstructorCaseModel body) => body.Name;
+    }
+
+    private sealed class ConstructorCaseModel
+    {
+        public ConstructorCaseModel([Required] string name) => Name = name;
+
+        [Required]
+        public string Name { get; }
+    }
 }

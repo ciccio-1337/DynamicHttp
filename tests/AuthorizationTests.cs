@@ -1,9 +1,13 @@
 using System.Net;
+using System.Reflection;
+using System.Reflection.Emit;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Authorization.Policy;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -308,6 +312,153 @@ public sealed class AuthorizationTests
         Assert.Contains("AddAuthorization", exception.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Mapping_requires_authentication_services_for_authorized_endpoints()
+    {
+        // AddAuthorization() alone is not enough: PolicyEvaluator.AuthenticateAsync calls
+        // HttpContext.AuthenticateAsync, which needs AddAuthentication().
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddAuthorization();
+        builder.Services.AddDynamicHttp(options =>
+            options.ScanAssemblies(typeof(AuthorizationService).Assembly));
+
+        using WebApplication app = builder.Build();
+
+        var exception = Assert.Throws<DynamicHttpConfigurationException>(
+            () => app.MapDynamicHttp());
+
+        Assert.Contains("AddAuthentication", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Mapping_requires_registered_authentication_schemes_for_authorized_endpoints()
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddAuthentication();
+        builder.Services.AddAuthorization();
+        builder.Services.AddDynamicHttp(options =>
+            options.ScanAssemblies(typeof(AuthorizationService).Assembly));
+
+        using WebApplication app = builder.Build();
+
+        var exception = Assert.Throws<DynamicHttpConfigurationException>(
+            () => app.MapDynamicHttp());
+
+        Assert.Contains(TestAuthHandler.SchemeName, exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Endpoint_without_authorization_metadata_does_not_require_authorization_services()
+    {
+        // Regression: the delegate used to resolve IAuthorizationPolicyProvider for every
+        // request, so an anonymous-only application returned 500 on every endpoint.
+        var context = new DefaultHttpContext
+        {
+            RequestServices = new ServiceCollection().BuildServiceProvider()
+        };
+        context.SetEndpoint(new Endpoint(
+            _ => Task.CompletedTask,
+            new EndpointMetadataCollection(),
+            "anonymous"));
+
+        Assert.True(await DynamicHttpEndpointRouteBuilderExtensions.AuthorizeAsync(context));
+    }
+
+    [Fact]
+    public async Task Anonymous_only_application_without_authorization_services_serves_requests()
+    {
+        // Regression: MapDynamicHttp only requires authorization services when an endpoint
+        // needs them, but the delegate used to resolve IAuthorizationPolicyProvider for every
+        // request. An application whose services are all anonymous therefore returned 500 on
+        // every endpoint. An emitted assembly keeps this test independent from the shared test
+        // assembly, which intentionally contains authorized services.
+        Assembly assembly = EmitAnonymousServiceAssembly();
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddDynamicHttp(options => options.ScanAssemblies(assembly));
+
+        await using WebApplication app = builder.Build();
+        app.UseDynamicHttpExceptionHandling();
+        app.MapDynamicHttp();
+        await app.StartAsync();
+
+        HttpResponseMessage response = await app.GetTestClient()
+            .GetAsync("/api/anonymous-probe");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("\"anonymous\"", await response.Content.ReadAsStringAsync());
+    }
+
+    private static Assembly EmitAnonymousServiceAssembly()
+    {
+        string assemblyName = "DynamicHttp.AnonymousProbe." + Guid.NewGuid().ToString("N");
+        AssemblyBuilder assembly = AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName(assemblyName), AssemblyBuilderAccess.Run);
+        ModuleBuilder module = assembly.DefineDynamicModule(assemblyName);
+
+        TypeBuilder service = module.DefineType(
+            "AnonymousProbeService",
+            TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.Class);
+
+        service.SetCustomAttribute(new CustomAttributeBuilder(
+            typeof(HttpServiceAttribute).GetConstructor([typeof(string)])!,
+            ["/api/anonymous-probe"]));
+
+        MethodBuilder method = service.DefineMethod(
+            "Get",
+            MethodAttributes.Public | MethodAttributes.HideBySig,
+            typeof(string),
+            Type.EmptyTypes);
+
+        method.SetCustomAttribute(new CustomAttributeBuilder(
+            typeof(HttpGetAttribute).GetConstructor([typeof(string)])!,
+            [string.Empty]));
+
+        ILGenerator il = method.GetILGenerator();
+        il.Emit(OpCodes.Ldstr, "anonymous");
+        il.Emit(OpCodes.Ret);
+
+        service.DefineDefaultConstructor(MethodAttributes.Public);
+        service.CreateType();
+
+        return assembly;
+    }
+
+    [Fact]
+    public async Task Effective_policy_is_resolved_once_per_endpoint()
+    {
+        CountingPolicyProvider.Calls = 0;
+
+        // Call the mapped delegate's authorization directly so the framework
+        // AuthorizationMiddleware (which WebApplication adds automatically when authorization
+        // services are registered) does not contribute its own policy resolution.
+        var services = new ServiceCollection();
+        var authorizationOptions = new AuthorizationOptions();
+        authorizationOptions.AddPolicy("read", policy => policy.RequireClaim("perm", "read"));
+        services.AddSingleton<IAuthorizationPolicyProvider>(_ =>
+            new CountingPolicyProvider(Options.Create(authorizationOptions)));
+        services.AddSingleton<IPolicyEvaluator, SucceedingPolicyEvaluator>();
+        using ServiceProvider provider = services.BuildServiceProvider();
+
+        var endpoint = new Endpoint(
+            _ => Task.CompletedTask,
+            new EndpointMetadataCollection(new AuthorizeAttribute("read")),
+            "policy-cache");
+
+        for (int i = 0; i < 2; i++)
+        {
+            var context = new DefaultHttpContext { RequestServices = provider };
+            context.SetEndpoint(endpoint);
+
+            Assert.True(await DynamicHttpEndpointRouteBuilderExtensions.AuthorizeAsync(context));
+        }
+
+        Assert.Equal(1, CountingPolicyProvider.Calls);
+    }
+
     private static HttpRequestMessage Request(string path, params (string Name, string Value)[] headers)
     {
         var request = new HttpRequestMessage(HttpMethod.Get, path);
@@ -358,6 +509,37 @@ public sealed class AuthorizationTests
 
         await app.StartAsync();
         return app;
+    }
+
+    private sealed class CountingPolicyProvider(IOptions<AuthorizationOptions> options)
+        : DefaultAuthorizationPolicyProvider(options)
+    {
+        public static int Calls { get; set; }
+
+        // DefaultAuthorizationPolicyProvider reports caching support only for its exact type, so
+        // the subclass must opt in explicitly.
+        public override bool AllowsCachingPolicies => true;
+
+        public override Task<AuthorizationPolicy?> GetPolicyAsync(string policyName)
+        {
+            Calls++;
+            return base.GetPolicyAsync(policyName);
+        }
+    }
+
+    private sealed class SucceedingPolicyEvaluator : IPolicyEvaluator
+    {
+        public Task<AuthenticateResult> AuthenticateAsync(
+            AuthorizationPolicy policy, HttpContext context) =>
+            Task.FromResult(AuthenticateResult.Success(
+                new AuthenticationTicket(new ClaimsPrincipal(new ClaimsIdentity("test")), "test")));
+
+        public Task<PolicyAuthorizationResult> AuthorizeAsync(
+            AuthorizationPolicy policy,
+            AuthenticateResult authenticationResult,
+            HttpContext context,
+            object? resource) =>
+            Task.FromResult(PolicyAuthorizationResult.Success());
     }
 }
 

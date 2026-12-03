@@ -147,7 +147,7 @@ The framework `[Authorize]` and `[AllowAnonymous]` attributes are honored too an
 
 Authorization and allow-anonymous metadata declared on interfaces is honored as well, at both type and method level. This keeps a contract such as `interface IUserService { [DynamicAuthorize] Task<User> Get(); }` protected when implemented by a discovered service. The built-in framework `[Authorize]` cannot be placed on an interface type (its own `AttributeUsage` does not allow it), and a framework `[AllowAnonymous]` cannot be placed on an interface member either; use the DynamicHttp attributes there.
 
-Set `options.RequireAuthorizationByDefault = true` to make authentication the default: every endpoint without `[DynamicAuthorize]`, framework `[Authorize]`, or an allow-anonymous marker requires an authenticated user. Mapping fails fast when authorization services are not registered (`AddAuthorization()` or `AddAuthorizationBuilder()`) and when `RequireAuthorizationByDefault` conflicts across `AddDynamicHttp` calls. Authorization is enforced by the mapped request delegate itself, using the endpoint's effective policy (including a configured fallback policy), so it fails closed even when `app.UseAuthorization()` is missing. `app.UseAuthentication()` is still required to populate `HttpContext.User`; when it is absent, protected endpoints challenge with 401.
+Set `options.RequireAuthorizationByDefault = true` to make authentication the default: every endpoint without `[DynamicAuthorize]`, framework `[Authorize]`, or an allow-anonymous marker requires an authenticated user. Mapping fails fast when authorization services (`AddAuthorization()` or `AddAuthorizationBuilder()`) are not registered for endpoints that require authorization, when `RequireAuthorizationByDefault` conflicts across `AddDynamicHttp` calls, when `AddAuthentication()` is missing for authorized endpoints, and when an explicitly referenced authentication scheme is not registered. An application whose endpoints are all anonymous does not need authorization services at all. Authorization is enforced by the mapped request delegate itself, using the endpoint's effective policy (including a configured fallback policy), so it fails closed even when `app.UseAuthorization()` is missing; the effective policy is cached per endpoint when the policy provider allows caching. `app.UseAuthentication()` is still recommended to populate `HttpContext.User` for non-authorization code.
 
 ### Antiforgery (CSRF)
 
@@ -202,4 +202,7 @@ constraints (for example `{id:int}` vs `{id:min(1)}`, or `{id:int}` vs `{id:date
 constrained parameter on the same segment (`{id}` vs `{id:int}`) and with a catch-all
 (`{*path}`), because route precedence could otherwise let one endpoint shadow the other's
 authorization. Detection fails closed: constraints whose overlap
-cannot be ruled out (custom, unknown or regex constraints) are reported as conflicts.
+cannot be ruled out (custom, unknown or regex constraints) are reported as conflicts. A
+multi-segment catch-all such as `/x/{**path}` is not compared with routes that have more
+segments (`/x/{id}/y`); routing precedence resolves those deterministically, and each endpoint
+keeps its own authorization.
