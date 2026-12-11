@@ -67,13 +67,33 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                 "DynamicHttp configuration error: AddDynamicHttp() must be called before MapDynamicHttp().");
         }
 
-        bool hasAuthorizationMetadata = registry.RequireAuthorizationByDefault ||
-            registry.Definitions.Any(definition =>
+        IReadOnlyList<EndpointDefinition> definitions = registry.Definitions;
+
+        // RequireAuthorizationByDefault only adds a bare RequireAuthorization() to non-anonymous
+        // endpoints without authorization metadata, so the option alone must not force
+        // authorization services when every endpoint is anonymous.
+        bool requiresDefaultAuthorization = registry.RequireAuthorizationByDefault &&
+            definitions.Any(definition =>
+                !definition.AllowAnonymous && definition.Authorization.Count == 0);
+
+        bool hasAuthorizationMetadata = requiresDefaultAuthorization ||
+            definitions.Any(definition =>
                 definition.Authorization.Count > 0 && !definition.AllowAnonymous);
 
-        if (hasAuthorizationMetadata &&
+        IAuthorizationPolicyProvider? policyProvider =
+            endpoints.ServiceProvider.GetService<IAuthorizationPolicyProvider>();
+
+        // The mapped delegate enforces a configured fallback policy too, so a fallback-only
+        // application needs exactly the same services as one with explicit authorization metadata.
+        AuthorizationPolicy? fallbackPolicy = policyProvider is null
+            ? null
+            : policyProvider.GetFallbackPolicyAsync().GetAwaiter().GetResult();
+        bool hasFallbackPolicy = fallbackPolicy is not null &&
+            definitions.Any(definition => !definition.AllowAnonymous);
+
+        if ((hasAuthorizationMetadata || hasFallbackPolicy) &&
             (endpoints.ServiceProvider.GetService<IAuthorizationService>() is null ||
-                endpoints.ServiceProvider.GetService<IAuthorizationPolicyProvider>() is null ||
+                policyProvider is null ||
                 endpoints.ServiceProvider.GetService<IPolicyEvaluator>() is null))
         {
             throw new DynamicHttpConfigurationException(
@@ -83,7 +103,7 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                 "UseAuthentication() is still required to populate HttpContext.User.");
         }
 
-        if (hasAuthorizationMetadata)
+        if (hasAuthorizationMetadata || hasFallbackPolicy)
         {
             // PolicyEvaluator.AuthenticateAsync calls HttpContext.AuthenticateAsync, so authorized
             // endpoints need authentication services even when the application uses a custom
@@ -97,7 +117,14 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                     "authorization itself, so this fails at startup instead of at request time.");
             }
 
-            ValidateAuthenticationSchemes(endpoints.ServiceProvider, registry.Definitions);
+            ValidateAuthenticationSchemes(endpoints.ServiceProvider, definitions, fallbackPolicy);
+
+            // A policy without explicit AuthenticationSchemes relies on the default scheme at
+            // challenge/forbid time; without one every rejected request would fail with a 500.
+            AuthorizationPolicy? defaultPolicy =
+                policyProvider?.GetDefaultPolicyAsync().GetAwaiter().GetResult();
+            ValidateDefaultAuthenticationScheme(endpoints.ServiceProvider, definitions,
+                registry.RequireAuthorizationByDefault, defaultPolicy, fallbackPolicy);
         }
 
         bool requireAntiforgeryByDefault = registry.RequireAntiforgeryByDefault;
@@ -313,20 +340,23 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
     /// <summary>
     /// Resolves the endpoint's effective policy once when the registered provider allows caching
     /// (the default provider does). Providers that do not allow caching keep the previous
-    /// per-request resolution so dynamic policies continue to work.
+    /// per-request resolution so dynamic policies continue to work. A failed resolution is not
+    /// cached, so a transient provider failure can be retried instead of poisoning the endpoint
+    /// for the lifetime of the process.
     /// </summary>
-    private static Task<AuthorizationPolicy?> GetPolicyAsync(IServiceProvider services, Endpoint endpoint)
+    private static async Task<AuthorizationPolicy?> GetPolicyAsync(
+        IServiceProvider services, Endpoint endpoint)
     {
         IAuthorizationPolicyProvider? policyProvider = services.GetService<IAuthorizationPolicyProvider>();
 
         if (policyProvider is null)
         {
-            return ResolvePolicyAsync(null, endpoint);
+            return await ResolvePolicyAsync(null, endpoint);
         }
 
         if (!policyProvider.AllowsCachingPolicies)
         {
-            return ResolvePolicyAsync(policyProvider, endpoint);
+            return await ResolvePolicyAsync(policyProvider, endpoint);
         }
 
         Lazy<Task<AuthorizationPolicy?>> lazy = EndpointPolicies.GetValue(
@@ -335,7 +365,21 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                 () => ResolvePolicyAsync(policyProvider, endpoint),
                 LazyThreadSafetyMode.ExecutionAndPublication));
 
-        return lazy.Value;
+        try
+        {
+            return await lazy.Value;
+        }
+        catch
+        {
+            // Remove only this entry: a concurrent request may already have installed a fresh one.
+            if (EndpointPolicies.TryGetValue(endpoint, out Lazy<Task<AuthorizationPolicy?>>? cached) &&
+                ReferenceEquals(cached, lazy))
+            {
+                EndpointPolicies.Remove(endpoint);
+            }
+
+            throw;
+        }
     }
 
     private static async Task<AuthorizationPolicy?> ResolvePolicyAsync(
@@ -363,20 +407,27 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
     }
 
     /// <summary>
-    /// Validates that every authentication scheme referenced by an authorized endpoint is
-    /// registered, turning a request-time 500 into a startup configuration error.
+    /// Validates that every authentication scheme referenced by an authorized endpoint or by the
+    /// fallback policy is registered, turning a request-time 500 into a startup configuration
+    /// error.
     /// </summary>
     private static void ValidateAuthenticationSchemes(IServiceProvider services,
-        IReadOnlyList<EndpointDefinition> definitions)
+        IReadOnlyList<EndpointDefinition> definitions, AuthorizationPolicy? fallbackPolicy)
     {
         IAuthenticationSchemeProvider? schemeProvider =
             services.GetService<IAuthenticationSchemeProvider>();
 
-        foreach (string scheme in definitions
+        IEnumerable<string> schemes = definitions
             .Where(definition => !definition.AllowAnonymous)
             .SelectMany(definition => definition.Authorization)
-            .SelectMany(authorization => SplitSchemes(authorization.AuthenticationSchemes))
-            .Distinct(StringComparer.Ordinal))
+            .SelectMany(authorization => SplitSchemes(authorization.AuthenticationSchemes));
+
+        if (fallbackPolicy is not null)
+        {
+            schemes = schemes.Concat(fallbackPolicy.AuthenticationSchemes);
+        }
+
+        foreach (string scheme in schemes.Distinct(StringComparer.Ordinal))
         {
             if (schemeProvider?.GetSchemeAsync(scheme).GetAwaiter().GetResult() is null)
             {
@@ -386,6 +437,50 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                     "AddAuthentication() or remove it from the authorization metadata.");
             }
         }
+    }
+
+    /// <summary>
+    /// Validates that a default challenge/forbid scheme exists when an enforced policy does not
+    /// name its schemes. Endpoints that set <c>AuthenticationSchemes</c> explicitly (or inherit a
+    /// default policy that does) do not need one.
+    /// </summary>
+    private static void ValidateDefaultAuthenticationScheme(IServiceProvider services,
+        IReadOnlyList<EndpointDefinition> definitions,
+        bool requireAuthorizationByDefault,
+        AuthorizationPolicy? defaultPolicy,
+        AuthorizationPolicy? fallbackPolicy)
+    {
+        bool defaultPolicyHasSchemes = defaultPolicy is { AuthenticationSchemes.Count: > 0 };
+
+        bool needsDefaultScheme =
+            fallbackPolicy is { AuthenticationSchemes.Count: 0 } ||
+            definitions.Any(definition =>
+                !definition.AllowAnonymous &&
+                (definition.Authorization.Count > 0 || requireAuthorizationByDefault) &&
+                definition.Authorization.All(authorization =>
+                    string.IsNullOrWhiteSpace(authorization.AuthenticationSchemes)) &&
+                !defaultPolicyHasSchemes);
+
+        if (!needsDefaultScheme)
+        {
+            return;
+        }
+
+        IAuthenticationSchemeProvider? schemeProvider =
+            services.GetService<IAuthenticationSchemeProvider>();
+
+        if (schemeProvider is not null &&
+            schemeProvider.GetDefaultChallengeSchemeAsync().GetAwaiter().GetResult() is not null &&
+            schemeProvider.GetDefaultForbidSchemeAsync().GetAwaiter().GetResult() is not null)
+        {
+            return;
+        }
+
+        throw new DynamicHttpConfigurationException(
+            "DynamicHttp configuration error: endpoints that require authorization need a default " +
+            "authentication scheme, but no default challenge/forbid scheme is registered. Call " +
+            "AddAuthentication(\"<scheme>\") (or configure AuthenticationOptions.DefaultScheme); " +
+            "endpoints that set AuthenticationSchemes explicitly do not need a default.");
     }
 
     private static IEnumerable<string> SplitSchemes(string? schemes) =>

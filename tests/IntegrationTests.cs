@@ -1012,6 +1012,19 @@ public sealed class IntegrationTests
         Assert.Equal("\"\"", await client.GetStringAsync("/api/values/arrayquery"));
     }
 
+    [Theory]
+    [InlineData("/api/values/nullablearrayquery")]
+    [InlineData("/api/values/nullablelistquery")]
+    [InlineData("/api/values/defaultedlistquery")]
+    public async Task Missing_nullable_collection_query_binds_null(string path)
+    {
+        await using WebApplication app = await StartAppAsync();
+        var client = app.GetTestClient();
+
+        Assert.Equal("\"<null>\"", await client.GetStringAsync(path));
+        Assert.Equal("\"1,2\"", await client.GetStringAsync(path + "?ids=1&ids=2"));
+    }
+
     [Fact]
     public async Task Scalar_query_with_multiple_values_uses_the_first()
     {
@@ -1363,6 +1376,18 @@ public sealed class ValuesService
 
     [HttpGet("/arrayquery")]
     public string ArrayQuery([FromQuery] int[] ids) => string.Join(",", ids);
+
+    [HttpGet("/nullablearrayquery")]
+    public string NullableArrayQuery([FromQuery] int[]? ids) =>
+        ids is null ? "<null>" : string.Join(",", ids);
+
+    [HttpGet("/nullablelistquery")]
+    public string NullableListQuery([FromQuery] List<int>? ids) =>
+        ids is null ? "<null>" : string.Join(",", ids);
+
+    [HttpGet("/defaultedlistquery")]
+    public string DefaultedListQuery([FromQuery] List<int>? ids = null) =>
+        ids is null ? "<null>" : string.Join(",", ids);
 
     [HttpGet("/nullconverted")]
     public string NullConverted([FromQuery] NullReturningValue value) => value.ToString();

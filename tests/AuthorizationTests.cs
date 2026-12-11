@@ -350,6 +350,103 @@ public sealed class AuthorizationTests
     }
 
     [Fact]
+    public void Mapping_requires_a_default_authentication_scheme_for_authorized_endpoints()
+    {
+        // AddAuthentication() without a default scheme registers IAuthenticationService, so the
+        // old check passed and the first authorized request failed with a 500.
+        Assembly assembly = EmitProbeServiceAssembly(authorize: true);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddAuthentication();
+        builder.Services.AddAuthorization();
+        builder.Services.AddDynamicHttp(options => options.ScanAssemblies(assembly));
+
+        using WebApplication app = builder.Build();
+
+        var exception = Assert.Throws<DynamicHttpConfigurationException>(
+            () => app.MapDynamicHttp());
+
+        Assert.Contains("default authentication scheme", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Mapping_requires_authentication_services_for_a_fallback_policy()
+    {
+        // The delegate enforces the fallback policy, so a fallback-only application needs
+        // AddAuthentication() even though it has no explicit authorization metadata.
+        Assembly assembly = EmitProbeServiceAssembly();
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddAuthorization(options =>
+            options.FallbackPolicy = new AuthorizationPolicyBuilder()
+                .RequireAuthenticatedUser()
+                .Build());
+        builder.Services.AddDynamicHttp(options => options.ScanAssemblies(assembly));
+
+        using WebApplication app = builder.Build();
+
+        var exception = Assert.Throws<DynamicHttpConfigurationException>(
+            () => app.MapDynamicHttp());
+
+        Assert.Contains("AddAuthentication", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Mapping_succeeds_without_a_default_scheme_when_every_endpoint_names_a_scheme()
+    {
+        // Explicit AuthenticationSchemes make a default scheme unnecessary; the default-scheme
+        // check must not reject this valid configuration.
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddDynamicHttp(options =>
+            options.ScanAssemblies(typeof(AuthorizationService).Assembly));
+        builder.Services
+            .AddAuthentication()
+            .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { })
+            .AddScheme<AuthenticationSchemeOptions, RejectingAuthHandler>(RejectingAuthHandler.SchemeName, _ => { });
+        builder.Services.AddAuthorizationBuilder()
+            .AddPolicy("read", policy => policy.RequireClaim("perm", "read"));
+
+        await using WebApplication app = builder.Build();
+        app.UseDynamicHttpExceptionHandling();
+        app.MapDynamicHttp();
+        await app.StartAsync();
+
+        HttpResponseMessage response = await app.GetTestClient()
+            .SendAsync(Request("/api/auth/scheme", User("mario")));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Require_authorization_by_default_does_not_require_services_when_every_endpoint_is_anonymous()
+    {
+        // The option only adds a bare RequireAuthorization() to non-anonymous endpoints without
+        // metadata, so an all-anonymous application still needs no authorization services.
+        Assembly assembly = EmitProbeServiceAssembly(allowAnonymous: true);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddDynamicHttp(options =>
+        {
+            options.ScanAssemblies(assembly);
+            options.RequireAuthorizationByDefault = true;
+        });
+
+        await using WebApplication app = builder.Build();
+        app.UseDynamicHttpExceptionHandling();
+        app.MapDynamicHttp();
+        await app.StartAsync();
+
+        HttpResponseMessage response = await app.GetTestClient()
+            .GetAsync("/api/anonymous-probe");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Fact]
     public async Task Endpoint_without_authorization_metadata_does_not_require_authorization_services()
     {
         // Regression: the delegate used to resolve IAuthorizationPolicyProvider for every
@@ -374,7 +471,7 @@ public sealed class AuthorizationTests
         // request. An application whose services are all anonymous therefore returned 500 on
         // every endpoint. An emitted assembly keeps this test independent from the shared test
         // assembly, which intentionally contains authorized services.
-        Assembly assembly = EmitAnonymousServiceAssembly();
+        Assembly assembly = EmitProbeServiceAssembly();
 
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -392,8 +489,11 @@ public sealed class AuthorizationTests
         Assert.Equal("\"anonymous\"", await response.Content.ReadAsStringAsync());
     }
 
-    private static Assembly EmitAnonymousServiceAssembly()
+    private static Assembly EmitProbeServiceAssembly(
+        bool authorize = false,
+        bool allowAnonymous = false)
     {
+        const string route = "/api/anonymous-probe";
         string assemblyName = "DynamicHttp.AnonymousProbe." + Guid.NewGuid().ToString("N");
         AssemblyBuilder assembly = AssemblyBuilder.DefineDynamicAssembly(
             new AssemblyName(assemblyName), AssemblyBuilderAccess.Run);
@@ -405,7 +505,21 @@ public sealed class AuthorizationTests
 
         service.SetCustomAttribute(new CustomAttributeBuilder(
             typeof(HttpServiceAttribute).GetConstructor([typeof(string)])!,
-            ["/api/anonymous-probe"]));
+            [route]));
+
+        if (authorize)
+        {
+            service.SetCustomAttribute(new CustomAttributeBuilder(
+                typeof(DynamicAuthorizeAttribute).GetConstructor(Type.EmptyTypes)!,
+                []));
+        }
+
+        if (allowAnonymous)
+        {
+            service.SetCustomAttribute(new CustomAttributeBuilder(
+                typeof(DynamicAllowAnonymousAttribute).GetConstructor(Type.EmptyTypes)!,
+                []));
+        }
 
         MethodBuilder method = service.DefineMethod(
             "Get",
@@ -457,6 +571,36 @@ public sealed class AuthorizationTests
         }
 
         Assert.Equal(1, CountingPolicyProvider.Calls);
+    }
+
+    [Fact]
+    public async Task Policy_cache_is_evicted_when_resolution_fails()
+    {
+        // A transient provider failure must not poison the endpoint for the process lifetime.
+        var services = new ServiceCollection();
+        var authorizationOptions = new AuthorizationOptions();
+        authorizationOptions.AddPolicy("read", policy => policy.RequireClaim("perm", "read"));
+        var policyProvider = new TransientFaultPolicyProvider(Options.Create(authorizationOptions));
+        services.AddSingleton<IAuthorizationPolicyProvider>(policyProvider);
+        services.AddSingleton<IPolicyEvaluator, SucceedingPolicyEvaluator>();
+        using ServiceProvider provider = services.BuildServiceProvider();
+
+        var endpoint = new Endpoint(
+            _ => Task.CompletedTask,
+            new EndpointMetadataCollection(new AuthorizeAttribute("read")),
+            "policy-cache-failure");
+
+        var failingContext = new DefaultHttpContext { RequestServices = provider };
+        failingContext.SetEndpoint(endpoint);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            DynamicHttpEndpointRouteBuilderExtensions.AuthorizeAsync(failingContext));
+
+        var retryContext = new DefaultHttpContext { RequestServices = provider };
+        retryContext.SetEndpoint(endpoint);
+
+        Assert.True(await DynamicHttpEndpointRouteBuilderExtensions.AuthorizeAsync(retryContext));
+        Assert.Equal(2, policyProvider.Calls);
     }
 
     private static HttpRequestMessage Request(string path, params (string Name, string Value)[] headers)
@@ -523,6 +667,26 @@ public sealed class AuthorizationTests
         public override Task<AuthorizationPolicy?> GetPolicyAsync(string policyName)
         {
             Calls++;
+            return base.GetPolicyAsync(policyName);
+        }
+    }
+
+    private sealed class TransientFaultPolicyProvider(IOptions<AuthorizationOptions> options)
+        : DefaultAuthorizationPolicyProvider(options)
+    {
+        public int Calls { get; private set; }
+
+        public override bool AllowsCachingPolicies => true;
+
+        public override Task<AuthorizationPolicy?> GetPolicyAsync(string policyName)
+        {
+            Calls++;
+
+            if (Calls == 1)
+            {
+                throw new InvalidOperationException("transient policy failure");
+            }
+
             return base.GetPolicyAsync(policyName);
         }
     }

@@ -611,6 +611,18 @@ internal static class DynamicHttpDiscovery
                 throw Configuration(service, method,
                     $"Parameter '{parameter.Name}' cannot be bound: ref struct types such as 'Span<T>' are not supported.");
             }
+
+            if (parameter.Kind is BindingKind.Route or BindingKind.Query or BindingKind.Header &&
+                parameter.ParameterType.IsArray &&
+                (parameter.ParameterType.GetArrayRank() != 1 ||
+                    parameter.ParameterType.GetElementType()!.IsPointer))
+            {
+                // BindValues builds a rank-1 array from a flat value list, so any other shape would
+                // reach the invoker with the wrong type and fail with a 500.
+                throw Configuration(service, method,
+                    $"Parameter '{parameter.Name}' cannot be bound: only single-dimensional arrays " +
+                    "of non-pointer elements are supported for route, query and header values.");
+            }
         }
 
         int bodyCount = parameters.Count(x => x.Kind == BindingKind.Body);

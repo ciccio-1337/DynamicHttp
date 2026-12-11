@@ -159,6 +159,13 @@ internal static class DynamicHttpBinding
             return ConvertValue(values.FirstOrDefault(), definition);
         }
 
+        if (values.Count == 0 && (definition.Parameter.HasDefaultValue || definition.IsNullable))
+        {
+            // No values were supplied. Honor the declared default/nullability instead of
+            // fabricating an empty collection; a non-nullable collection still binds empty.
+            return ConvertValue(null, definition);
+        }
+
         ParameterDefinition elementDefinition = definition with { ParameterType = elementType };
 
         List<object?> items = [];

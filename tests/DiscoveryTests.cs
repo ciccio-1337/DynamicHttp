@@ -638,6 +638,21 @@ public sealed class DiscoveryTests
         Assert.Contains("ref struct", exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public void Multi_dimensional_array_query_parameter_throws_configuration_error()
+    {
+        var method = typeof(MultiDimensionalArrayQuery)
+            .GetMethod(nameof(MultiDimensionalArrayQuery.Get))!;
+        var parameters = DynamicHttpDiscovery.BuildParameters(
+            typeof(MultiDimensionalArrayQuery), method);
+
+        var exception = Assert.Throws<DynamicHttpConfigurationException>(() =>
+            DynamicHttpDiscovery.ValidateParameters(
+                "/api/md", parameters, typeof(MultiDimensionalArrayQuery), method));
+
+        Assert.Contains("single-dimensional arrays", exception.Message, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("/api/{id:int}", "/api/{id:datetime}")]
     [InlineData("/api/{id:alpha}", "/api/{id:datetime}")]
@@ -774,6 +789,11 @@ public sealed class DiscoveryTests
     private sealed class MultipleBodies
     {
         public string Get(BodyOne first, BodyTwo second) => $"{first.GetHashCode()}{second.GetHashCode()}";
+    }
+
+    private sealed class MultiDimensionalArrayQuery
+    {
+        public string Get([FromQuery] int[,] ids) => ids.Length.ToString();
     }
 
     private sealed class BodyOne { }
