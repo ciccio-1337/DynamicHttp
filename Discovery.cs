@@ -623,6 +623,18 @@ internal static class DynamicHttpDiscovery
                     $"Parameter '{parameter.Name}' cannot be bound: only single-dimensional arrays " +
                     "of non-pointer elements are supported for route, query and header values.");
             }
+
+            if (parameter.Kind == BindingKind.Route &&
+                DynamicHttpBinding.TryGetCollectionElementType(parameter.ParameterType, out _))
+            {
+                // A route value is a single segment value, while BindAsync uses the scalar
+                // conversion path for route parameters. Rejecting collections at startup avoids
+                // passing discovery and then returning 400 on every request.
+                throw Configuration(service, method,
+                    $"Parameter '{parameter.Name}' cannot be bound from route values: route " +
+                    "parameters are single-valued, so array and collection route parameters are " +
+                    "not supported. Bind collections from [FromQuery] or [FromHeader] instead.");
+            }
         }
 
         int bodyCount = parameters.Count(x => x.Kind == BindingKind.Body);

@@ -421,6 +421,136 @@ public sealed class AuthorizationTests
     }
 
     [Fact]
+    public void Mapping_rejects_unregistered_scheme_in_default_policy()
+    {
+        // A bare [DynamicAuthorize] inherits the default policy; a scheme it names must be
+        // validated at startup instead of returning 500 on the first protected request.
+        Assembly assembly = EmitProbeServiceAssembly(authorize: true);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services
+            .AddAuthentication()
+            .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { });
+        builder.Services.AddAuthorization(options =>
+        {
+            options.DefaultPolicy = new AuthorizationPolicyBuilder("Missing")
+                .RequireAuthenticatedUser()
+                .Build();
+        });
+        builder.Services.AddDynamicHttp(options => options.ScanAssemblies(assembly));
+
+        using WebApplication app = builder.Build();
+
+        var exception = Assert.Throws<DynamicHttpConfigurationException>(
+            () => app.MapDynamicHttp());
+
+        Assert.Contains("Missing", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Mapping_succeeds_when_default_policy_names_its_authentication_scheme()
+    {
+        // The default policy supplies the scheme for a bare [DynamicAuthorize], so no explicit
+        // default scheme is required.
+        Assembly assembly = EmitProbeServiceAssembly(authorize: true);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services
+            .AddAuthentication()
+            .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { })
+            .AddScheme<AuthenticationSchemeOptions, RejectingAuthHandler>(RejectingAuthHandler.SchemeName, _ => { });
+        builder.Services.AddAuthorization(options =>
+        {
+            options.DefaultPolicy = new AuthorizationPolicyBuilder(TestAuthHandler.SchemeName)
+                .RequireAuthenticatedUser()
+                .Build();
+        });
+        builder.Services.AddDynamicHttp(options => options.ScanAssemblies(assembly));
+
+        await using WebApplication app = builder.Build();
+        app.UseDynamicHttpExceptionHandling();
+        app.MapDynamicHttp();
+        await app.StartAsync();
+
+        HttpResponseMessage response = await app.GetTestClient()
+            .SendAsync(Request("/api/anonymous-probe", User("mario")));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Fact]
+    public void Mapping_requires_a_default_scheme_when_named_policy_does_not_name_one()
+    {
+        // A named policy suppresses the default policy. Default-policy schemes must not make a
+        // named-policy endpoint look as if it has a scheme when it does not.
+        Assembly assembly = EmitProbeServiceAssembly(policy: "read");
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services
+            .AddAuthentication()
+            .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { })
+            .AddScheme<AuthenticationSchemeOptions, RejectingAuthHandler>(RejectingAuthHandler.SchemeName, _ => { });
+        builder.Services.AddAuthorization(options =>
+        {
+            options.DefaultPolicy = new AuthorizationPolicyBuilder(TestAuthHandler.SchemeName)
+                .RequireAuthenticatedUser()
+                .Build();
+            options.AddPolicy("read", policy => policy.RequireClaim("perm", "read"));
+        });
+        builder.Services.AddDynamicHttp(options => options.ScanAssemblies(assembly));
+
+        using WebApplication app = builder.Build();
+
+        var exception = Assert.Throws<DynamicHttpConfigurationException>(
+            () => app.MapDynamicHttp());
+
+        Assert.Contains("default authentication scheme", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Mapping_succeeds_when_named_policy_names_its_authentication_scheme()
+    {
+        // A named policy that carries AuthenticationSchemes does not need a default scheme, and
+        // the endpoint must challenge with that policy's scheme instead of failing with 500.
+        Assembly assembly = EmitProbeServiceAssembly(policy: "read");
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services
+            .AddAuthentication()
+            .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { })
+            .AddScheme<AuthenticationSchemeOptions, RejectingAuthHandler>(RejectingAuthHandler.SchemeName, _ => { });
+        builder.Services.AddAuthorization(options =>
+        {
+            options.AddPolicy("read", policy => policy
+                .AddAuthenticationSchemes(TestAuthHandler.SchemeName)
+                .RequireClaim("perm", "read"));
+        });
+        builder.Services.AddDynamicHttp(options => options.ScanAssemblies(assembly));
+
+        await using WebApplication app = builder.Build();
+        app.UseDynamicHttpExceptionHandling();
+        app.MapDynamicHttp();
+        await app.StartAsync();
+        var client = app.GetTestClient();
+
+        HttpResponseMessage unauthorized = await client.SendAsync(
+            Request("/api/anonymous-probe"));
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode);
+
+        HttpResponseMessage forbidden = await client.SendAsync(
+            Request("/api/anonymous-probe", User("mario")));
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+
+        HttpResponseMessage allowed = await client.SendAsync(
+            Request("/api/anonymous-probe", User("mario"), Permission("read")));
+        Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
+    }
+
+    [Fact]
     public async Task Require_authorization_by_default_does_not_require_services_when_every_endpoint_is_anonymous()
     {
         // The option only adds a bare RequireAuthorization() to non-anonymous endpoints without
@@ -491,7 +621,8 @@ public sealed class AuthorizationTests
 
     private static Assembly EmitProbeServiceAssembly(
         bool authorize = false,
-        bool allowAnonymous = false)
+        bool allowAnonymous = false,
+        string? policy = null)
     {
         const string route = "/api/anonymous-probe";
         string assemblyName = "DynamicHttp.AnonymousProbe." + Guid.NewGuid().ToString("N");
@@ -507,11 +638,23 @@ public sealed class AuthorizationTests
             typeof(HttpServiceAttribute).GetConstructor([typeof(string)])!,
             [route]));
 
-        if (authorize)
+        if (authorize || policy is not null)
         {
-            service.SetCustomAttribute(new CustomAttributeBuilder(
-                typeof(DynamicAuthorizeAttribute).GetConstructor(Type.EmptyTypes)!,
-                []));
+            ConstructorInfo constructor = typeof(DynamicAuthorizeAttribute)
+                .GetConstructor(Type.EmptyTypes)!;
+
+            if (policy is null)
+            {
+                service.SetCustomAttribute(new CustomAttributeBuilder(constructor, []));
+            }
+            else
+            {
+                service.SetCustomAttribute(new CustomAttributeBuilder(
+                    constructor,
+                    [],
+                    [typeof(DynamicAuthorizeAttribute).GetProperty(nameof(DynamicAuthorizeAttribute.Policy))!],
+                    [policy]));
+            }
         }
 
         if (allowAnonymous)

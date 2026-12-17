@@ -204,7 +204,7 @@ internal static class DynamicHttpBinding
     /// example <c>HashSet&lt;T&gt;</c>) are not bound as collections and fall back to the scalar
     /// path, which reports a 400 instead of failing later at invocation time.
     /// </summary>
-    private static bool TryGetCollectionElementType(Type type, out Type elementType)
+    internal static bool TryGetCollectionElementType(Type type, out Type elementType)
     {
         if (type == typeof(string))
         {

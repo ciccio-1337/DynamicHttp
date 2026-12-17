@@ -117,14 +117,13 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                     "authorization itself, so this fails at startup instead of at request time.");
             }
 
-            ValidateAuthenticationSchemes(endpoints.ServiceProvider, definitions, fallbackPolicy);
-
-            // A policy without explicit AuthenticationSchemes relies on the default scheme at
-            // challenge/forbid time; without one every rejected request would fail with a 500.
-            AuthorizationPolicy? defaultPolicy =
-                policyProvider?.GetDefaultPolicyAsync().GetAwaiter().GetResult();
-            ValidateDefaultAuthenticationScheme(endpoints.ServiceProvider, definitions,
-                registry.RequireAuthorizationByDefault, defaultPolicy, fallbackPolicy);
+            // Validate the effective schemes the mapped delegate will use for every
+            // non-anonymous endpoint. The scheme resolution mirrors
+            // AuthorizationPolicy.CombineAsync (including when a named policy suppresses the
+            // default policy), so startup checks match runtime behavior without requiring every
+            // referenced named policy to be registered at mapping time.
+            ValidateAuthorizationPolicies(endpoints.ServiceProvider, policyProvider!, definitions,
+                registry.RequireAuthorizationByDefault, fallbackPolicy);
         }
 
         bool requireAntiforgeryByDefault = registry.RequireAntiforgeryByDefault;
@@ -407,27 +406,98 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
     }
 
     /// <summary>
-    /// Validates that every authentication scheme referenced by an authorized endpoint or by the
-    /// fallback policy is registered, turning a request-time 500 into a startup configuration
-    /// error.
+    /// Validates that every authentication scheme referenced by an enforced authorization policy
+    /// is registered, and that policies without explicit schemes have a default challenge/forbid
+    /// scheme. The effective schemes are determined the same way
+    /// <c>AuthorizationPolicy.CombineAsync</c> combines metadata: named policies contribute their
+    /// own schemes and suppress the default policy, while bare (or scheme-only) metadata inherits
+    /// the default policy's schemes.
     /// </summary>
-    private static void ValidateAuthenticationSchemes(IServiceProvider services,
-        IReadOnlyList<EndpointDefinition> definitions, AuthorizationPolicy? fallbackPolicy)
+    private static void ValidateAuthorizationPolicies(IServiceProvider services,
+        IAuthorizationPolicyProvider policyProvider,
+        IReadOnlyList<EndpointDefinition> definitions,
+        bool requireAuthorizationByDefault,
+        AuthorizationPolicy? fallbackPolicy)
     {
         IAuthenticationSchemeProvider? schemeProvider =
             services.GetService<IAuthenticationSchemeProvider>();
 
-        IEnumerable<string> schemes = definitions
-            .Where(definition => !definition.AllowAnonymous)
-            .SelectMany(definition => definition.Authorization)
-            .SelectMany(authorization => SplitSchemes(authorization.AuthenticationSchemes));
+        AuthorizationPolicy? defaultPolicy =
+            policyProvider.GetDefaultPolicyAsync().GetAwaiter().GetResult();
+        var namedPolicies = new Dictionary<string, AuthorizationPolicy?>(StringComparer.Ordinal);
+        var schemes = new HashSet<string>(StringComparer.Ordinal);
+        bool needsDefaultScheme = false;
 
-        if (fallbackPolicy is not null)
+        foreach (EndpointDefinition definition in definitions)
         {
-            schemes = schemes.Concat(fallbackPolicy.AuthenticationSchemes);
+            if (definition.AllowAnonymous)
+            {
+                continue;
+            }
+
+            var endpointSchemes = new List<string>();
+
+            if (definition.Authorization.Count == 0)
+            {
+                if (requireAuthorizationByDefault)
+                {
+                    AddSchemes(endpointSchemes, defaultPolicy?.AuthenticationSchemes);
+                }
+                else if (fallbackPolicy is not null)
+                {
+                    AddSchemes(endpointSchemes, fallbackPolicy.AuthenticationSchemes);
+                }
+                else
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                foreach (AuthorizeAttribute authorization in definition.Authorization)
+                {
+                    bool usesDefaultPolicy = true;
+
+                    if (!string.IsNullOrWhiteSpace(authorization.Policy))
+                    {
+                        if (!namedPolicies.TryGetValue(authorization.Policy, out AuthorizationPolicy? named))
+                        {
+                            named = policyProvider.GetPolicyAsync(authorization.Policy)
+                                .GetAwaiter().GetResult();
+                            namedPolicies[authorization.Policy] = named;
+                        }
+
+                        AddSchemes(endpointSchemes, named?.AuthenticationSchemes);
+                        usesDefaultPolicy = false;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(authorization.Roles))
+                    {
+                        usesDefaultPolicy = false;
+                    }
+
+                    AddSchemes(endpointSchemes, SplitSchemes(authorization.AuthenticationSchemes));
+
+                    if (usesDefaultPolicy)
+                    {
+                        AddSchemes(endpointSchemes, defaultPolicy?.AuthenticationSchemes);
+                    }
+                }
+            }
+
+            if (endpointSchemes.Count == 0)
+            {
+                needsDefaultScheme = true;
+                continue;
+            }
+
+            foreach (string scheme in endpointSchemes)
+            {
+                schemes.Add(scheme);
+            }
         }
 
-        foreach (string scheme in schemes.Distinct(StringComparer.Ordinal))
+        foreach (string scheme in schemes)
         {
             if (schemeProvider?.GetSchemeAsync(scheme).GetAwaiter().GetResult() is null)
             {
@@ -437,37 +507,11 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                     "AddAuthentication() or remove it from the authorization metadata.");
             }
         }
-    }
-
-    /// <summary>
-    /// Validates that a default challenge/forbid scheme exists when an enforced policy does not
-    /// name its schemes. Endpoints that set <c>AuthenticationSchemes</c> explicitly (or inherit a
-    /// default policy that does) do not need one.
-    /// </summary>
-    private static void ValidateDefaultAuthenticationScheme(IServiceProvider services,
-        IReadOnlyList<EndpointDefinition> definitions,
-        bool requireAuthorizationByDefault,
-        AuthorizationPolicy? defaultPolicy,
-        AuthorizationPolicy? fallbackPolicy)
-    {
-        bool defaultPolicyHasSchemes = defaultPolicy is { AuthenticationSchemes.Count: > 0 };
-
-        bool needsDefaultScheme =
-            fallbackPolicy is { AuthenticationSchemes.Count: 0 } ||
-            definitions.Any(definition =>
-                !definition.AllowAnonymous &&
-                (definition.Authorization.Count > 0 || requireAuthorizationByDefault) &&
-                definition.Authorization.All(authorization =>
-                    string.IsNullOrWhiteSpace(authorization.AuthenticationSchemes)) &&
-                !defaultPolicyHasSchemes);
 
         if (!needsDefaultScheme)
         {
             return;
         }
-
-        IAuthenticationSchemeProvider? schemeProvider =
-            services.GetService<IAuthenticationSchemeProvider>();
 
         if (schemeProvider is not null &&
             schemeProvider.GetDefaultChallengeSchemeAsync().GetAwaiter().GetResult() is not null &&
@@ -481,6 +525,22 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
             "authentication scheme, but no default challenge/forbid scheme is registered. Call " +
             "AddAuthentication(\"<scheme>\") (or configure AuthenticationOptions.DefaultScheme); " +
             "endpoints that set AuthenticationSchemes explicitly do not need a default.");
+    }
+
+    private static void AddSchemes(List<string> target, IEnumerable<string>? source)
+    {
+        if (source is null)
+        {
+            return;
+        }
+
+        foreach (string scheme in source)
+        {
+            if (!string.IsNullOrWhiteSpace(scheme))
+            {
+                target.Add(scheme);
+            }
+        }
     }
 
     private static IEnumerable<string> SplitSchemes(string? schemes) =>
@@ -530,15 +590,6 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
         AuthenticationOptions? options = services
             .GetService<IOptions<AuthenticationOptions>>()?.Value;
 
-        string? defaultScheme = options?.DefaultScheme ??
-            options?.DefaultAuthenticateScheme ??
-            options?.DefaultChallengeScheme;
-
-        if (string.IsNullOrEmpty(defaultScheme))
-        {
-            return false;
-        }
-
         IAuthenticationSchemeProvider? provider = services
             .GetService<IAuthenticationSchemeProvider>();
 
@@ -547,10 +598,24 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
             return false;
         }
 
-        AuthenticationScheme? scheme = provider
-            .GetSchemeAsync(defaultScheme)
-            .GetAwaiter()
-            .GetResult();
+        string? configuredScheme = options?.DefaultScheme ??
+            options?.DefaultAuthenticateScheme ??
+            options?.DefaultChallengeScheme;
+
+        AuthenticationScheme? scheme;
+
+        if (string.IsNullOrEmpty(configuredScheme))
+        {
+            // .NET 10/11 selects the sole registered scheme as the default even when
+            // AuthenticationOptions has no explicit default. Resolve the effective default
+            // through the provider instead of reading the options directly.
+            scheme = provider.GetDefaultChallengeSchemeAsync().GetAwaiter().GetResult() ??
+                provider.GetDefaultAuthenticateSchemeAsync().GetAwaiter().GetResult();
+        }
+        else
+        {
+            scheme = provider.GetSchemeAsync(configuredScheme).GetAwaiter().GetResult();
+        }
 
         return scheme is not null &&
             typeof(CookieAuthenticationHandler).IsAssignableFrom(scheme.HandlerType);

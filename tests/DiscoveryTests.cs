@@ -654,6 +654,21 @@ public sealed class DiscoveryTests
     }
 
     [Theory]
+    [InlineData(typeof(RouteArrayEndpoint))]
+    [InlineData(typeof(RouteListEndpoint))]
+    public void Collection_route_parameter_throws_configuration_error(Type endpointType)
+    {
+        var method = endpointType.GetMethod(nameof(RouteArrayEndpoint.Get))!;
+        var parameters = DynamicHttpDiscovery.BuildParameters(endpointType, method);
+
+        var exception = Assert.Throws<DynamicHttpConfigurationException>(() =>
+            DynamicHttpDiscovery.ValidateParameters(
+                "/api/route-collection/{ids}", parameters, endpointType, method));
+
+        Assert.Contains("route parameters are single-valued", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData("/api/{id:int}", "/api/{id:datetime}")]
     [InlineData("/api/{id:alpha}", "/api/{id:datetime}")]
     [InlineData("/api/{id:bool}", "/api/{id:alpha}")]
@@ -794,6 +809,16 @@ public sealed class DiscoveryTests
     private sealed class MultiDimensionalArrayQuery
     {
         public string Get([FromQuery] int[,] ids) => ids.Length.ToString();
+    }
+
+    private sealed class RouteArrayEndpoint
+    {
+        public string Get([FromRoute] int[] ids) => string.Join(",", ids);
+    }
+
+    private sealed class RouteListEndpoint
+    {
+        public string Get([FromRoute] List<int> ids) => string.Join(",", ids);
     }
 
     private sealed class BodyOne { }
