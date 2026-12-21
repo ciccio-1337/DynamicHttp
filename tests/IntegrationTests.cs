@@ -1163,6 +1163,91 @@ public sealed class IntegrationTests
         Assert.Equal(HttpStatusCode.OK, valid.StatusCode);
     }
 
+    [Fact]
+    public async Task Query_endpoint_uses_declared_default_for_struct_value_type()
+    {
+        await using WebApplication app = await StartAppAsync();
+        var client = app.GetTestClient();
+
+        string body = await client.GetStringAsync("/api/values/structdefault");
+
+        Assert.Equal("\"<default>\"", body);
+    }
+
+    [Fact]
+    public async Task Empty_uri_query_value_for_non_nullable_parameter_returns_bad_request()
+    {
+        await using WebApplication app = await StartAppAsync();
+        var client = app.GetTestClient();
+
+        var response = await client.GetAsync("/api/values/uriempty?uri=");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Empty_uri_query_value_for_nullable_parameter_binds_null()
+    {
+        await using WebApplication app = await StartAppAsync();
+        var client = app.GetTestClient();
+
+        string body = await client.GetStringAsync("/api/values/uriempty-nullable?uri=");
+
+        Assert.Equal("\"<null>\"", body);
+    }
+
+    [Fact]
+    public async Task Nullable_collection_elements_accept_empty_values()
+    {
+        await using WebApplication app = await StartAppAsync();
+        var client = app.GetTestClient();
+
+        string body = await client.GetStringAsync("/api/values/nullableelements?ids=&ids=2");
+
+        Assert.Equal("\"null,2\"", body);
+    }
+
+    [Fact]
+    public async Task Validatable_collection_body_runs_wrapper_validation()
+    {
+        await using WebApplication app = await StartAppAsync();
+        var client = app.GetTestClient();
+
+        var invalid = await client.PostAsync("/api/values/validatablecollection",
+            new StringContent("""[{"price":1},{"price":2}]""",
+                Encoding.UTF8, "application/json"));
+        string body = await invalid.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.Contains("too many lines", body, StringComparison.Ordinal);
+
+        var valid = await client.PostAsync("/api/values/validatablecollection",
+            new StringContent("""[{"price":1}]""", Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.OK, valid.StatusCode);
+    }
+
+    [Fact]
+    public async Task Nested_collection_body_validation_reaches_sealed_collection_elements()
+    {
+        await using WebApplication app = await StartAppAsync();
+        var client = app.GetTestClient();
+
+        var invalid = await client.PostAsync("/api/values/nestedcollectionbody",
+            new StringContent("""{"items":[[{"price":0}]]}""",
+                Encoding.UTF8, "application/json"));
+        string body = await invalid.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.Contains("Items[0][0].Price", body, StringComparison.Ordinal);
+
+        var valid = await client.PostAsync("/api/values/nestedcollectionbody",
+            new StringContent("""{"items":[[{"price":5}]]}""",
+                Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.OK, valid.StatusCode);
+    }
+
     private static async Task<WebApplication> StartCookieAuthAppAsync(
         Action<DynamicHttpOptions>? configureOptions = null)
     {
@@ -1262,6 +1347,20 @@ public sealed class ValuesService
 
     [HttpGet("/mixeddefaults")]
     public string MixedDefaults([FromQuery] string mode = "fast", [FromQuery] int? count = 5) => $"{mode}|{count}";
+
+    [HttpGet("/structdefault")]
+    public string StructDefault([FromQuery] DateTime since = default) =>
+        since == default ? "<default>" : since.ToString("O", CultureInfo.InvariantCulture);
+
+    [HttpGet("/uriempty")]
+    public string UriEmpty([FromQuery] Uri uri) => uri.ToString();
+
+    [HttpGet("/uriempty-nullable")]
+    public string UriEmptyNullable([FromQuery] Uri? uri) => uri?.ToString() ?? "<null>";
+
+    [HttpGet("/nullableelements")]
+    public string NullableElements([FromQuery] int?[] ids) =>
+        string.Join(",", ids.Select(id => id?.ToString(CultureInfo.InvariantCulture) ?? "null"));
 
     [HttpPost("/nullablebody")]
     public string NullableBody([FromBody] string? value) => value ?? "<null>";
@@ -1366,6 +1465,14 @@ public sealed class ValuesService
 
     [HttpPost("/rootcollectionbody")]
     public IResult RootCollectionBody([FromBody] List<CollectionBodyLine> lines) => Results.Ok(lines);
+
+    [HttpPost("/validatablecollection")]
+    public IResult ValidatableCollection([FromBody] ValidatableCollectionBody lines) =>
+        Results.Ok(lines.Count);
+
+    [HttpPost("/nestedcollectionbody")]
+    public IResult NestedCollectionBody([FromBody] NestedCollectionBodyRequest request) =>
+        Results.Ok(request);
 
     [HttpPost("/manylines")]
     public IResult ManyLines([FromBody] List<CollectionBodyLine> lines) => Results.Ok(lines);
@@ -1512,6 +1619,26 @@ public sealed class CollectionBodyLine
 {
     [Range(1, 100)]
     public int Price { get; set; }
+}
+
+public sealed class ValidatableCollectionBody : List<CollectionBodyLine>, IValidatableObject
+{
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+    {
+        if (Count > 1)
+        {
+            yield return new ValidationResult("too many lines", ["Lines"]);
+        }
+    }
+}
+
+public sealed class NestedCollectionBodyRequest
+{
+    public SealedLineCollection[] Items { get; set; } = [];
+}
+
+public sealed class SealedLineCollection : List<CollectionBodyLine>
+{
 }
 
 [JsonPolymorphic]

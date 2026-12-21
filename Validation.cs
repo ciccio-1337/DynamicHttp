@@ -194,14 +194,8 @@ internal static class DynamicHttpValidation
 
         List<ValidationPropertyPlan> properties = [];
 
-        foreach (PropertyInfo property in type.GetProperties(
-            BindingFlags.Public | BindingFlags.Instance))
+        foreach (PropertyInfo property in GetValidationProperties(type))
         {
-            if (property.GetIndexParameters().Length > 0 || !property.CanRead)
-            {
-                continue;
-            }
-
             if (!hasDirectValidation &&
                 property.GetCustomAttributes<ValidationAttribute>(true).Any())
             {
@@ -237,12 +231,17 @@ internal static class DynamicHttpValidation
     {
         foreach ((Type type, _) in Traverse(root))
         {
+            bool isCollection = TryGetEnumerableElementType(type, out _);
+
             // A polymorphic, abstract or interface input is deserialized to a runtime type that is
             // only known after binding. Validation must run against that runtime type, otherwise
             // annotations declared on a derived type are skipped. Any non-sealed reference type
             // can be replaced by a derived type (including via a custom JSON type resolver that
-            // carries no attribute), so it always validates the runtime type as well.
-            if (type.IsInterface || type.IsAbstract || !type.IsSealed || IsPolymorphic(type))
+            // carries no attribute), so it always validates the runtime type as well. Collection
+            // wrappers are exempt: every List<T> is non-sealed, but a plain List<int> has no
+            // validation metadata and must not force validation on every collection body.
+            if (!isCollection &&
+                (type.IsInterface || type.IsAbstract || !type.IsSealed || IsPolymorphic(type)))
             {
                 return true;
             }
@@ -252,22 +251,16 @@ internal static class DynamicHttpValidation
                 return true;
             }
 
-            // Type-level attributes (for example [CustomValidation] on the model class) are
-            // executed by Validator.TryValidateObject when the plan is marked as directly
-            // validated.
+            // Type-level attributes (for example [CustomValidation] on the model class or on a
+            // custom collection wrapper) are executed by Validator.TryValidateObject when the
+            // plan is marked as directly validated.
             if (type.GetCustomAttributes<ValidationAttribute>(inherit: true).Any())
             {
                 return true;
             }
 
-            foreach (PropertyInfo property in type.GetProperties(
-                BindingFlags.Public | BindingFlags.Instance))
+            foreach (PropertyInfo property in GetValidationProperties(type))
             {
-                if (property.GetIndexParameters().Length > 0)
-                {
-                    continue;
-                }
-
                 if (property.GetCustomAttributes<ValidationAttribute>(true).Any())
                 {
                     return true;
@@ -296,33 +289,6 @@ internal static class DynamicHttpValidation
         if (!type.IsValueType && !visited.Add(value))
         {
             // The graph contains a cycle (or a shared reference); validate each object once.
-            return;
-        }
-
-        if (TryGetEnumerableElementType(type, out _))
-        {
-            // A body root (and any element reached through another collection) can be a
-            // collection: List<T>, T[], List<List<T>>. The DataAnnotations metadata lives on the
-            // elements, never on the collection wrapper, so enumerate instead of inspecting
-            // properties. The visited set above still protects against self-referencing
-            // collections.
-            int index = 0;
-
-            foreach (object? item in (IEnumerable)value)
-            {
-                if (results.Count >= MaxCollectedErrors)
-                {
-                    return;
-                }
-
-                if (item is not null)
-                {
-                    ValidateNode(item, $"{path}[{index}]", services, results, visited);
-                }
-
-                index++;
-            }
-
             return;
         }
 
@@ -375,28 +341,33 @@ internal static class DynamicHttpValidation
                 ? property.Property.Name
                 : $"{path}.{property.Property.Name}";
 
-            if (property.IsEnumerable)
-            {
-                int index = 0;
+            // Validate the child as a whole: when it is a collection, ValidateNode validates a
+            // custom wrapper (IValidatableObject/type-level attributes) before enumerating its
+            // elements. Enumerating here would skip the wrapper.
+            ValidateNode(child, childPath, services, results, visited);
+        }
 
-                foreach (object? item in (IEnumerable)child)
+        if (TryGetEnumerableElementType(type, out _))
+        {
+            // A body root (and any element reached through another collection) can be a
+            // collection: List<T>, T[], List<List<T>>. Validate its elements after the wrapper
+            // itself has been validated. The visited set above still protects against
+            // self-referencing collections.
+            int index = 0;
+
+            foreach (object? item in (IEnumerable)value)
+            {
+                if (results.Count >= MaxCollectedErrors)
                 {
-                    if (results.Count >= MaxCollectedErrors)
-                    {
-                        return;
-                    }
-
-                    if (item is not null)
-                    {
-                        ValidateNode(item, $"{childPath}[{index}]", services, results, visited);
-                    }
-
-                    index++;
+                    return;
                 }
-            }
-            else
-            {
-                ValidateNode(child, childPath, services, results, visited);
+
+                if (item is not null)
+                {
+                    ValidateNode(item, $"{path}[{index}]", services, results, visited);
+                }
+
+                index++;
             }
         }
     }
@@ -461,18 +432,17 @@ internal static class DynamicHttpValidation
 
     /// <summary>
     /// Enumerates the types that can carry DataAnnotations metadata, following nested complex
-    /// properties, collection elements and declared <c>[JsonDerivedType]</c> targets. The path is
-    /// the object path used in error messages (for example <c>Child</c> or <c>Items[]</c>).
+    /// properties, collection wrappers and elements, and declared <c>[JsonDerivedType]</c>
+    /// targets. Collection elements are expanded recursively so nested collections such as
+    /// <c>List&lt;List&lt;Item&gt;&gt;</c> or <c>Item[][]</c> reach <c>Item</c>. The path is the
+    /// object path used in error messages (for example <c>Child</c> or <c>Items[]</c>).
     /// </summary>
     private static IEnumerable<(Type Type, string Path)> Traverse(Type root)
     {
         Queue<(Type Type, string Path)> queue = new();
         HashSet<Type> visited = [];
 
-        foreach (Type rootType in ValidationRoots(root))
-        {
-            queue.Enqueue((rootType, string.Empty));
-        }
+        queue.Enqueue((Unwrap(root), string.Empty));
 
         while (queue.TryDequeue(out (Type Type, string Path) current))
         {
@@ -490,14 +460,18 @@ internal static class DynamicHttpValidation
                 queue.Enqueue((derived, current.Path));
             }
 
-            foreach (PropertyInfo property in type.GetProperties(
-                BindingFlags.Public | BindingFlags.Instance))
+            if (TryGetEnumerableElementType(type, out Type elementType))
             {
-                if (property.GetIndexParameters().Length > 0)
-                {
-                    continue;
-                }
+                elementType = Unwrap(elementType);
 
+                if (!IsSimple(elementType))
+                {
+                    queue.Enqueue((elementType, $"{current.Path}[]"));
+                }
+            }
+
+            foreach (PropertyInfo property in GetValidationProperties(type))
+            {
                 Type propertyType = Unwrap(property.PropertyType);
 
                 if (IsSimple(propertyType))
@@ -509,21 +483,47 @@ internal static class DynamicHttpValidation
                     ? property.Name
                     : $"{current.Path}.{property.Name}";
 
-                if (TryGetEnumerableElementType(propertyType, out Type elementType))
-                {
-                    elementType = Unwrap(elementType);
-
-                    if (!IsSimple(elementType))
-                    {
-                        queue.Enqueue((elementType, $"{path}[]"));
-                    }
-                }
-                else
-                {
-                    queue.Enqueue((propertyType, path));
-                }
+                queue.Enqueue((propertyType, path));
             }
         }
+    }
+
+    /// <summary>
+    /// Returns the public readable properties that can participate in validation. For collection
+    /// wrappers, framework collection infrastructure properties (such as <c>Length</c>,
+    /// <c>Count</c> or <c>SyncRoot</c>) are skipped so traversal reaches the element type instead
+    /// of treating framework state as model members. Properties declared by custom collection
+    /// types are still included.
+    /// </summary>
+    private static IEnumerable<PropertyInfo> GetValidationProperties(Type type)
+    {
+        bool isCollection = TryGetEnumerableElementType(type, out _);
+
+        foreach (PropertyInfo property in type.GetProperties(
+            BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (property.GetIndexParameters().Length > 0 || !property.CanRead)
+            {
+                continue;
+            }
+
+            if (isCollection &&
+                property.DeclaringType is not null &&
+                IsFrameworkCollectionDeclaration(property.DeclaringType))
+            {
+                continue;
+            }
+
+            yield return property;
+        }
+    }
+
+    private static bool IsFrameworkCollectionDeclaration(Type declaringType)
+    {
+        string? ns = declaringType.Namespace;
+
+        return ns == "System" ||
+            (ns is not null && ns.StartsWith("System.Collections", StringComparison.Ordinal));
     }
 
     private static bool IsPolymorphic(Type type) =>
@@ -547,44 +547,6 @@ internal static class DynamicHttpValidation
             foreach (ParameterInfo parameter in constructor.GetParameters())
             {
                 yield return parameter;
-            }
-        }
-    }
-
-    /// <summary>
-    /// Expands a candidate body type to the types that can actually carry DataAnnotations
-    /// metadata, unwrapping arbitrary nesting of collections. For a plain object this yields the
-    /// type itself; for <c>List&lt;Foo&gt;</c> it yields <c>Foo</c>; for
-    /// <c>List&lt;List&lt;Foo&gt;&gt;</c> it yields <c>Foo</c>. Simple types are skipped because
-    /// they have no validation graph.
-    /// </summary>
-    private static IEnumerable<Type> ValidationRoots(Type type)
-    {
-        Queue<Type> queue = new();
-        HashSet<Type> visited = [];
-        queue.Enqueue(Unwrap(type));
-
-        while (queue.TryDequeue(out Type? current))
-        {
-            current = Unwrap(current);
-
-            if (current == typeof(string) || IsSimple(current))
-            {
-                continue;
-            }
-
-            if (TryGetEnumerableElementType(current, out Type elementType))
-            {
-                // Recurse instead of yielding the collection wrapper: List<List<Foo>> must
-                // produce Foo, not List<Foo>.
-                queue.Enqueue(elementType);
-
-                continue;
-            }
-
-            if (visited.Add(current))
-            {
-                yield return current;
             }
         }
     }

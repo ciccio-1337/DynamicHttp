@@ -31,6 +31,12 @@ public sealed record ParameterDefinition(ParameterInfo Parameter,
     /// </summary>
     public bool IsNullable { get; init; }
 
+    /// <summary>
+    /// Nullability of the element type for array/collection parameters. Used when converting
+    /// each supplied query/header value; it is independent from the collection's nullability.
+    /// </summary>
+    internal bool IsElementNullable { get; init; }
+
     /// <summary>DataAnnotations attributes declared directly on the parameter.</summary>
     public IReadOnlyList<ValidationAttribute> ValidationAttributes { get; init; } = [];
 

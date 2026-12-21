@@ -295,6 +295,9 @@ internal static class DynamicHttpDiscovery
             };
         }
 
+        bool elementNullable = DynamicHttpBinding.TryGetCollectionElementType(
+                p.ParameterType, out Type elementType) &&
+            IsElementNullable(p, nullability, elementType);
         bool requiresObjectValidation = false;
 
         if (definition.Kind == BindingKind.Body)
@@ -336,7 +339,8 @@ internal static class DynamicHttpDiscovery
             ValidationAttributes = p.GetCustomAttributes<ValidationAttribute>(true).ToArray(),
             // Object validation applies to body models. Injected services and framework
             // parameters are not DataAnnotations models and must not be validated.
-            RequiresObjectValidation = requiresObjectValidation
+            RequiresObjectValidation = requiresObjectValidation,
+            IsElementNullable = elementNullable
         };
     }
 
@@ -367,6 +371,56 @@ internal static class DynamicHttpDiscovery
         // Treat it as required instead of silently turning a required value into null; declared
         // C# default values are still honored by the binder.
         return nullability.Create(parameter).ReadState == NullabilityState.Nullable;
+    }
+
+    private static bool IsElementNullable(ParameterInfo parameter,
+        NullabilityInfoContext nullability,
+        Type elementType)
+    {
+        if (Nullable.GetUnderlyingType(elementType) is not null)
+        {
+            return true;
+        }
+
+        if (elementType.IsValueType)
+        {
+            return false;
+        }
+
+        NullabilityInfo info = nullability.Create(parameter);
+        NullabilityInfo? elementInfo = FindElementNullability(
+            info, parameter.ParameterType, elementType);
+
+        // An unknown annotation is treated as required, matching the scalar parameter behavior.
+        return elementInfo?.ReadState == NullabilityState.Nullable;
+    }
+
+    private static NullabilityInfo? FindElementNullability(NullabilityInfo info,
+        Type collectionType,
+        Type elementType)
+    {
+        if (collectionType.IsArray)
+        {
+            return info.ElementType;
+        }
+
+        if (!collectionType.IsGenericType ||
+            info.GenericTypeArguments.Length != collectionType.GetGenericArguments().Length)
+        {
+            return null;
+        }
+
+        Type[] arguments = collectionType.GetGenericArguments();
+
+        for (int i = 0; i < arguments.Length; i++)
+        {
+            if (arguments[i] == elementType)
+            {
+                return info.GenericTypeArguments[i];
+            }
+        }
+
+        return null;
     }
 
     private static bool IsSimple(Type type)
@@ -752,17 +806,27 @@ internal static class DynamicHttpDiscovery
 
         return leftKind == rightKind ||
             (IsNumericLike(leftKind) && IsNumericLike(rightKind)) ||
-            (IsAlphaLike(leftKind) && IsAlphaLike(rightKind));
+            (IsAlphaLike(leftKind) && IsAlphaLike(rightKind)) ||
+            (leftKind == ConstraintKind.Guid && IsGuidOverlapping(rightKind)) ||
+            (rightKind == ConstraintKind.Guid && IsGuidOverlapping(leftKind)) ||
+            (leftKind == ConstraintKind.Floating && rightKind == ConstraintKind.Alpha) ||
+            (leftKind == ConstraintKind.Alpha && rightKind == ConstraintKind.Floating);
     }
 
     // DateTime overlaps both families at runtime: DateTime.TryParse("5") succeeds and so does
     // DateTime.TryParse("May"), while int and alpha constraints accept those values. Treating
     // datetime as disjoint from either family would let an ambiguous pair through.
     private static bool IsNumericLike(ConstraintKind kind) =>
-        kind is ConstraintKind.Numeric or ConstraintKind.DateTime;
+        kind is ConstraintKind.Integer or ConstraintKind.Floating or ConstraintKind.DateTime;
 
     private static bool IsAlphaLike(ConstraintKind kind) =>
         kind is ConstraintKind.Alpha or ConstraintKind.Boolean or ConstraintKind.DateTime;
+
+    // Guid accepts a 32-character hex string. Floating/decimal constraints also accept a
+    // 32-character all-decimal string when it has leading zeros, and alpha accepts a 32-character
+    // hex string made only of letters (a-f). Integral constraints remain disjoint from guid.
+    private static bool IsGuidOverlapping(ConstraintKind kind) =>
+        kind is ConstraintKind.Floating or ConstraintKind.Alpha;
 
     private static ConstraintKind ClassifyConstraints(
         IReadOnlyList<RoutePatternParameterPolicyReference> policies)
@@ -779,8 +843,9 @@ internal static class DynamicHttpDiscovery
 
             ConstraintKind candidate = name switch
             {
-                "int" or "long" or "short" or "byte" or "decimal" or "double" or "float" or
-                    "min" or "max" or "range" => ConstraintKind.Numeric,
+                "int" or "long" or "short" or "byte" or
+                    "min" or "max" or "range" => ConstraintKind.Integer,
+                "decimal" or "double" or "float" => ConstraintKind.Floating,
                 "guid" => ConstraintKind.Guid,
                 "bool" => ConstraintKind.Boolean,
                 "datetime" => ConstraintKind.DateTime,
@@ -836,7 +901,8 @@ internal static class DynamicHttpDiscovery
         None,
         Unknown,
         Neutral,
-        Numeric,
+        Integer,
+        Floating,
         Guid,
         Boolean,
         DateTime,

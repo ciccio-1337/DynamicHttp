@@ -194,6 +194,57 @@ public sealed class ValidationTests
         Assert.False(DynamicHttpValidation.RequiresObjectValidation(typeof(PlainRequest)));
     }
 
+    [Fact]
+    public void Collection_wrapper_validatable_object_is_validated()
+    {
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        var request = new ValidatableCollection { "one", "two" };
+
+        Assert.True(DynamicHttpValidation.RequiresObjectValidation(typeof(ValidatableCollection)));
+
+        var results = DynamicHttpValidation.Validate(request, provider);
+
+        var result = Assert.Single(results);
+        Assert.Contains("too many items", result.ErrorMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Collection_wrapper_type_level_validation_attribute_is_enforced()
+    {
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        var request = new TypeLevelCollection { "one", "two" };
+
+        Assert.True(DynamicHttpValidation.RequiresObjectValidation(typeof(TypeLevelCollection)));
+
+        var results = DynamicHttpValidation.Validate(request, provider);
+
+        var result = Assert.Single(results);
+        Assert.Contains("collection type-level", result.ErrorMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Nested_collection_validation_requirement_is_detected()
+    {
+        Assert.True(DynamicHttpValidation.RequiresObjectValidation(typeof(NestedArrayCollectionRequest)));
+        Assert.True(DynamicHttpValidation.RequiresObjectValidation(typeof(NestedListCollectionRequest)));
+        Assert.True(DynamicHttpValidation.RequiresObjectValidation(typeof(SealedCollectionArrayRequest)));
+    }
+
+    [Fact]
+    public void Nested_collection_validation_reports_the_element_path()
+    {
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        var request = new NestedListCollectionRequest
+        {
+            Items = [[new CollectionLine { Price = 0 }]]
+        };
+
+        var results = DynamicHttpValidation.Validate(request, provider);
+
+        var result = Assert.Single(results);
+        Assert.Contains("Items[0][0].Price", result.MemberNames);
+    }
+
     private sealed class NestedRequest
     {
         [Required]
@@ -230,6 +281,49 @@ public sealed class ValidationTests
     private sealed class PlainRequest
     {
         public string Name { get; set; } = string.Empty;
+    }
+
+    private sealed class ValidatableCollection : List<string>, IValidatableObject
+    {
+        public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+        {
+            if (Count > 1)
+            {
+                yield return new ValidationResult("too many items", [nameof(Count)]);
+            }
+        }
+    }
+
+    [CustomValidation(typeof(TypeLevelCollectionValidator), nameof(TypeLevelCollectionValidator.Validate))]
+    private sealed class TypeLevelCollection : List<string>
+    {
+    }
+
+    public static class TypeLevelCollectionValidator
+    {
+        public static ValidationResult? Validate(object? value, ValidationContext context) =>
+            value is TypeLevelCollection { Count: > 1 }
+                ? new ValidationResult("collection type-level validation failed", ["Items"])
+                : ValidationResult.Success;
+    }
+
+    private sealed class NestedArrayCollectionRequest
+    {
+        public CollectionLine[][] Items { get; set; } = [];
+    }
+
+    private sealed class NestedListCollectionRequest
+    {
+        public List<List<CollectionLine>> Items { get; set; } = [];
+    }
+
+    private sealed class SealedCollection : List<CollectionLine>
+    {
+    }
+
+    private sealed class SealedCollectionArrayRequest
+    {
+        public SealedCollection[] Items { get; set; } = [];
     }
 
     private class NonSealedBase

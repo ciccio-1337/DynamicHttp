@@ -2,6 +2,8 @@ using System.Net;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Text;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
@@ -73,6 +75,46 @@ public sealed class AntiforgeryCookieTests
             new StringContent("""{"name":"mario"}""", Encoding.UTF8, "application/json"));
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Fact]
+    public void Explicit_authenticate_scheme_overrides_default_cookie_scheme()
+    {
+        var services = new ServiceCollection();
+        services.AddAuthentication(options =>
+            {
+                options.DefaultScheme = CookieAuthenticationDefaults.AuthenticationScheme;
+                options.DefaultAuthenticateScheme = TestAuthHandler.SchemeName;
+                options.DefaultChallengeScheme = TestAuthHandler.SchemeName;
+                options.DefaultForbidScheme = TestAuthHandler.SchemeName;
+            })
+            .AddCookie()
+            .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(
+                TestAuthHandler.SchemeName, _ => { });
+        using ServiceProvider provider = services.BuildServiceProvider();
+
+        Assert.False(DynamicHttpEndpointRouteBuilderExtensions
+            .UsesCookieAuthenticationByDefault(provider));
+    }
+
+    [Fact]
+    public void Explicit_cookie_authenticate_scheme_overrides_non_cookie_default_scheme()
+    {
+        var services = new ServiceCollection();
+        services.AddAuthentication(options =>
+            {
+                options.DefaultScheme = TestAuthHandler.SchemeName;
+                options.DefaultAuthenticateScheme = CookieAuthenticationDefaults.AuthenticationScheme;
+                options.DefaultChallengeScheme = CookieAuthenticationDefaults.AuthenticationScheme;
+                options.DefaultForbidScheme = CookieAuthenticationDefaults.AuthenticationScheme;
+            })
+            .AddCookie()
+            .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(
+                TestAuthHandler.SchemeName, _ => { });
+        using ServiceProvider provider = services.BuildServiceProvider();
+
+        Assert.True(DynamicHttpEndpointRouteBuilderExtensions
+            .UsesCookieAuthenticationByDefault(provider));
     }
 
     private static Assembly EmitCookieProbeAssembly()

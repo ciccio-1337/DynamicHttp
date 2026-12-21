@@ -166,7 +166,11 @@ internal static class DynamicHttpBinding
             return ConvertValue(null, definition);
         }
 
-        ParameterDefinition elementDefinition = definition with { ParameterType = elementType };
+        ParameterDefinition elementDefinition = definition with
+        {
+            ParameterType = elementType,
+            IsNullable = definition.IsElementNullable
+        };
 
         List<object?> items = [];
 
@@ -264,8 +268,20 @@ internal static class DynamicHttpBinding
             if (definition.Parameter.HasDefaultValue && definition.Parameter.DefaultValue is not DBNull)
             {
                 // A declared default is honored for every binding kind: non-nullable value
-                // types, nullable value types and reference types alike.
-                return definition.Parameter.DefaultValue;
+                // types, nullable value types and reference types alike. Reflection reports
+                // the default of many non-primitive value types (DateTime, Guid, custom
+                // structs) as null, so materialize the zero value instead of passing null to
+                // the compiled invoker.
+                object? declaredDefault = definition.Parameter.DefaultValue;
+
+                if (declaredDefault is null &&
+                    definition.ParameterType.IsValueType &&
+                    Nullable.GetUnderlyingType(definition.ParameterType) is null)
+                {
+                    return Activator.CreateInstance(definition.ParameterType);
+                }
+
+                return declaredDefault;
             }
 
             if (!definition.IsNullable)
@@ -322,7 +338,7 @@ internal static class DynamicHttpBinding
         }
         catch (Exception exception) when (exception is FormatException or InvalidCastException or OverflowException)
         {
-            if (TryConvertWithTypeConverter(value, target, out object? converted))
+            if (TryConvertWithTypeConverter(value, target, definition.IsNullable, out object? converted))
             {
                 return converted;
             }
@@ -391,7 +407,8 @@ internal static class DynamicHttpBinding
         };
     }
 
-    private static bool TryConvertWithTypeConverter(object value, Type target, out object? converted)
+    private static bool TryConvertWithTypeConverter(object value, Type target,
+        bool isNullable, out object? converted)
     {
         converted = null;
 
@@ -415,9 +432,10 @@ internal static class DynamicHttpBinding
         {
             object? result = converter.ConvertFromInvariantString(value.ToString()!);
 
-            // A converter that returns null cannot satisfy a non-nullable value type. Returning
-            // true here would let the binder unbox null at invocation time and produce a 500.
-            if (result is null && target.IsValueType && Nullable.GetUnderlyingType(target) is null)
+            // A converter that returns null cannot satisfy a non-nullable parameter (for example
+            // UriConverter maps an empty string to null). Returning true here would pass null to
+            // a required parameter and potentially fail later at invocation time.
+            if (result is null && !isNullable)
             {
                 return false;
             }

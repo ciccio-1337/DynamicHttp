@@ -332,6 +332,34 @@ public sealed class AuthorizationTests
     }
 
     [Fact]
+    public void Mapping_rejects_space_separated_authentication_schemes()
+    {
+        // AuthorizationPolicy.CombineAsync splits AuthenticationSchemes on commas only, so
+        // "Test Rejecting" is one invalid scheme at runtime; startup validation must reject it.
+        Assembly assembly = EmitProbeServiceAssembly(
+            schemes: $"{TestAuthHandler.SchemeName} {RejectingAuthHandler.SchemeName}");
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services
+            .AddAuthentication()
+            .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { })
+            .AddScheme<AuthenticationSchemeOptions, RejectingAuthHandler>(RejectingAuthHandler.SchemeName, _ => { });
+        builder.Services.AddAuthorization();
+        builder.Services.AddDynamicHttp(options => options.ScanAssemblies(assembly));
+
+        using WebApplication app = builder.Build();
+
+        var exception = Assert.Throws<DynamicHttpConfigurationException>(
+            () => app.MapDynamicHttp());
+
+        Assert.Contains(
+            $"{TestAuthHandler.SchemeName} {RejectingAuthHandler.SchemeName}",
+            exception.Message,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Mapping_requires_registered_authentication_schemes_for_authorized_endpoints()
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
@@ -622,7 +650,8 @@ public sealed class AuthorizationTests
     private static Assembly EmitProbeServiceAssembly(
         bool authorize = false,
         bool allowAnonymous = false,
-        string? policy = null)
+        string? policy = null,
+        string? schemes = null)
     {
         const string route = "/api/anonymous-probe";
         string assemblyName = "DynamicHttp.AnonymousProbe." + Guid.NewGuid().ToString("N");
@@ -638,23 +667,30 @@ public sealed class AuthorizationTests
             typeof(HttpServiceAttribute).GetConstructor([typeof(string)])!,
             [route]));
 
-        if (authorize || policy is not null)
+        if (authorize || policy is not null || schemes is not null)
         {
             ConstructorInfo constructor = typeof(DynamicAuthorizeAttribute)
                 .GetConstructor(Type.EmptyTypes)!;
+            var properties = new List<PropertyInfo>();
+            var values = new List<object>();
 
-            if (policy is null)
+            if (policy is not null)
             {
-                service.SetCustomAttribute(new CustomAttributeBuilder(constructor, []));
+                properties.Add(typeof(DynamicAuthorizeAttribute)
+                    .GetProperty(nameof(DynamicAuthorizeAttribute.Policy))!);
+                values.Add(policy);
             }
-            else
+
+            if (schemes is not null)
             {
-                service.SetCustomAttribute(new CustomAttributeBuilder(
-                    constructor,
-                    [],
-                    [typeof(DynamicAuthorizeAttribute).GetProperty(nameof(DynamicAuthorizeAttribute.Policy))!],
-                    [policy]));
+                properties.Add(typeof(DynamicAuthorizeAttribute)
+                    .GetProperty(nameof(DynamicAuthorizeAttribute.AuthenticationSchemes))!);
+                values.Add(schemes);
             }
+
+            service.SetCustomAttribute(properties.Count == 0
+                ? new CustomAttributeBuilder(constructor, [])
+                : new CustomAttributeBuilder(constructor, [], [.. properties], [.. values]));
         }
 
         if (allowAnonymous)

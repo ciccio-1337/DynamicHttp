@@ -668,10 +668,39 @@ public sealed class DiscoveryTests
         Assert.Contains("route parameters are single-valued", exception.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void BindNever_on_nested_collection_element_throws_configuration_error()
+    {
+        var method = typeof(BindNeverNestedCollectionService)
+            .GetMethod(nameof(BindNeverNestedCollectionService.Post))!;
+
+        var exception = Assert.Throws<DynamicHttpConfigurationException>(() =>
+            DynamicHttpDiscovery.BuildParameters(typeof(BindNeverNestedCollectionService), method));
+
+        Assert.Contains("BindNever", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("Secret", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Validation_attribute_on_nested_collection_constructor_parameter_throws_configuration_error()
+    {
+        var method = typeof(NestedConstructorValidationService)
+            .GetMethod(nameof(NestedConstructorValidationService.Post))!;
+
+        var exception = Assert.Throws<DynamicHttpConfigurationException>(() =>
+            DynamicHttpDiscovery.BuildParameters(typeof(NestedConstructorValidationService), method));
+
+        Assert.Contains("constructor parameter", exception.Message, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("/api/{id:int}", "/api/{id:datetime}")]
     [InlineData("/api/{id:alpha}", "/api/{id:datetime}")]
     [InlineData("/api/{id:bool}", "/api/{id:alpha}")]
+    [InlineData("/api/{id:double}", "/api/{id:guid}")]
+    [InlineData("/api/{id:float}", "/api/{id:guid}")]
+    [InlineData("/api/{id:decimal}", "/api/{id:guid}")]
+    [InlineData("/api/{id:alpha}", "/api/{id:guid}")]
     public void Overlapping_constraints_conflict(string left, string right)
     {
         EndpointDefinition[] endpoints =
@@ -876,6 +905,28 @@ public sealed class DiscoveryTests
     private sealed class BindNeverCollectionBody
     {
         public List<BindNeverItem> Items { get; set; } = [];
+    }
+
+    private sealed class BindNeverNestedCollectionService
+    {
+        public string Post([FromBody] BindNeverNestedCollectionBody body) =>
+            body.Items.Count.ToString();
+    }
+
+    private sealed class BindNeverNestedCollectionBody
+    {
+        public List<List<BindNeverItem>> Items { get; set; } = [];
+    }
+
+    private sealed class NestedConstructorValidationService
+    {
+        public string Post([FromBody] NestedConstructorValidationBody body) =>
+            body.Items.Count.ToString();
+    }
+
+    private sealed class NestedConstructorValidationBody
+    {
+        public List<List<ConstructorValidatedRecord>> Items { get; set; } = [];
     }
 
     private sealed class BindNeverItem

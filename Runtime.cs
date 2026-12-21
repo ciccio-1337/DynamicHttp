@@ -11,7 +11,6 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 
 namespace DynamicHttp;
 
@@ -543,10 +542,13 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
         }
     }
 
+    // AuthorizationPolicy.CombineAsync splits AuthenticationSchemes on commas only; mirroring
+    // that separator keeps startup validation aligned with the runtime policy (for example
+    // "Bearer Cookies" is one invalid scheme, not two schemes).
     private static IEnumerable<string> SplitSchemes(string? schemes) =>
         string.IsNullOrWhiteSpace(schemes)
             ? []
-            : schemes.Split([' ', ','],
+            : schemes.Split(',',
                 StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     private static async Task ChallengeOrForbidAsync(HttpContext context,
@@ -581,15 +583,17 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
     }
 
     /// <summary>
-    /// True when the default authentication scheme is a cookie handler. Cookie-authenticated
-    /// applications are exposed to CSRF on unsafe methods, so antiforgery is enabled by default
-    /// unless the application made an explicit choice.
+    /// True when the effective default authentication scheme is a cookie handler. Cookie-
+    /// authenticated applications are exposed to CSRF on unsafe methods, so antiforgery is
+    /// enabled by default unless the application made an explicit choice. The scheme provider
+    /// resolves DefaultAuthenticateScheme/DefaultChallengeScheme ahead of DefaultScheme (and
+    /// selects the sole registered scheme on .NET 10/11), so its effective defaults are used
+    /// instead of reimplementing option precedence. A PolicyScheme that forwards dynamically
+    /// cannot be resolved statically; applications using one should set
+    /// RequireAntiforgeryByDefault explicitly.
     /// </summary>
     internal static bool UsesCookieAuthenticationByDefault(IServiceProvider services)
     {
-        AuthenticationOptions? options = services
-            .GetService<IOptions<AuthenticationOptions>>()?.Value;
-
         IAuthenticationSchemeProvider? provider = services
             .GetService<IAuthenticationSchemeProvider>();
 
@@ -598,24 +602,9 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
             return false;
         }
 
-        string? configuredScheme = options?.DefaultScheme ??
-            options?.DefaultAuthenticateScheme ??
-            options?.DefaultChallengeScheme;
-
-        AuthenticationScheme? scheme;
-
-        if (string.IsNullOrEmpty(configuredScheme))
-        {
-            // .NET 10/11 selects the sole registered scheme as the default even when
-            // AuthenticationOptions has no explicit default. Resolve the effective default
-            // through the provider instead of reading the options directly.
-            scheme = provider.GetDefaultChallengeSchemeAsync().GetAwaiter().GetResult() ??
-                provider.GetDefaultAuthenticateSchemeAsync().GetAwaiter().GetResult();
-        }
-        else
-        {
-            scheme = provider.GetSchemeAsync(configuredScheme).GetAwaiter().GetResult();
-        }
+        AuthenticationScheme? scheme =
+            provider.GetDefaultAuthenticateSchemeAsync().GetAwaiter().GetResult() ??
+            provider.GetDefaultChallengeSchemeAsync().GetAwaiter().GetResult();
 
         return scheme is not null &&
             typeof(CookieAuthenticationHandler).IsAssignableFrom(scheme.HandlerType);
