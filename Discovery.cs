@@ -822,11 +822,13 @@ internal static class DynamicHttpDiscovery
     private static bool IsAlphaLike(ConstraintKind kind) =>
         kind is ConstraintKind.Alpha or ConstraintKind.Boolean or ConstraintKind.DateTime;
 
-    // Guid accepts a 32-character hex string. Floating/decimal constraints also accept a
+    // Guid accepts a 32-character hex string. All digit-only strings are valid hex, and integer
+    // constraints accept arbitrary leading zeros, so a value such as 31 zeros followed by "1"
+    // satisfies both Integral and Guid constraints. Floating/decimal constraints also accept a
     // 32-character all-decimal string when it has leading zeros, and alpha accepts a 32-character
-    // hex string made only of letters (a-f). Integral constraints remain disjoint from guid.
+    // hex string made only of letters (a-f).
     private static bool IsGuidOverlapping(ConstraintKind kind) =>
-        kind is ConstraintKind.Floating or ConstraintKind.Alpha;
+        kind is ConstraintKind.Integer or ConstraintKind.Floating or ConstraintKind.Alpha;
 
     private static ConstraintKind ClassifyConstraints(
         IReadOnlyList<RoutePatternParameterPolicyReference> policies)

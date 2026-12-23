@@ -264,9 +264,9 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                 route.RequireAuthorization();
             }
 
-            foreach (string tag in definition.Tags)
+            if (definition.Tags.Length > 0)
             {
-                route.WithTags(tag);
+                route.WithTags(definition.Tags);
             }
 
             if (definition.GroupName is not null)

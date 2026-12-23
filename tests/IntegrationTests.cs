@@ -556,6 +556,25 @@ public sealed class IntegrationTests
     }
 
     [Fact]
+    public async Task Body_model_with_throwing_getter_validates_other_properties()
+    {
+        await using WebApplication app = await StartAppAsync();
+        var client = app.GetTestClient();
+
+        var invalid = await client.PostAsync("/api/values/brokenggetterbody",
+            new StringContent("""{"name":""}""", Encoding.UTF8, "application/json"));
+        string body = await invalid.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.Contains("Name", body, StringComparison.Ordinal);
+
+        var valid = await client.PostAsync("/api/values/brokenggetterbody",
+            new StringContent("""{"name":"ok"}""", Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.OK, valid.StatusCode);
+    }
+
+    [Fact]
     public async Task Missing_value_on_nullable_oblivious_service_returns_bad_request()
     {
         await using WebApplication app = await StartAppAsync();
@@ -1445,6 +1464,9 @@ public sealed class ValuesService
     [HttpPost("/validatedbody")]
     public string ValidatedBody([FromBody] ValidatedBodyRequest request) => request.Name;
 
+    [HttpPost("/brokenggetterbody")]
+    public string BrokenGetterBody([FromBody] BrokenGetterBodyRequest request) => request.Name;
+
     [HttpPost("/antiforgery")]
     [DynamicAntiforgery]
     public string Antiforgery() => "antiforgery";
@@ -1595,6 +1617,15 @@ public sealed class ScopedProbeService
 public sealed record BodyRequest(string Name, int Age);
 
 public sealed record ValidatedBodyRequest([property: Required] string Name);
+
+public sealed class BrokenGetterBodyRequest
+{
+    [Required]
+    public string Name { get; set; } = string.Empty;
+
+    [Required]
+    public string Broken => throw new InvalidOperationException("broken getter");
+}
 
 public sealed class NestedBodyRequest
 {

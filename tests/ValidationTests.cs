@@ -71,6 +71,20 @@ public sealed class ValidationTests
     }
 
     [Fact]
+    public void Throwing_property_getter_does_not_skip_other_property_validation()
+    {
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        var request = new BrokenGetterRequest { Name = string.Empty };
+
+        Assert.True(DynamicHttpValidation.RequiresObjectValidation(typeof(BrokenGetterRequest)));
+
+        var results = DynamicHttpValidation.Validate(request, provider);
+
+        var result = Assert.Single(results);
+        Assert.Contains(nameof(BrokenGetterRequest.Name), result.MemberNames);
+    }
+
+    [Fact]
     public void Root_collection_body_is_validated()
     {
         using var provider = new ServiceCollection().BuildServiceProvider();
@@ -281,6 +295,15 @@ public sealed class ValidationTests
     private sealed class PlainRequest
     {
         public string Name { get; set; } = string.Empty;
+    }
+
+    private sealed class BrokenGetterRequest
+    {
+        [Required]
+        public string Name { get; set; } = string.Empty;
+
+        [Required]
+        public string Broken => throw new InvalidOperationException("getter boom");
     }
 
     private sealed class ValidatableCollection : List<string>, IValidatableObject

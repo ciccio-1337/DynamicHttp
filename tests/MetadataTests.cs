@@ -32,6 +32,8 @@ public sealed class MetadataTests
         ITagsMetadata tags = Assert.IsAssignableFrom<ITagsMetadata>(
             endpoint.Metadata.GetMetadata<ITagsMetadata>());
         Assert.Contains("metadata", tags.Tags);
+        Assert.Contains("extra", tags.Tags);
+        Assert.Single(endpoint.Metadata.GetOrderedMetadata<ITagsMetadata>());
 
         IEndpointGroupNameMetadata group = Assert.IsAssignableFrom<IEndpointGroupNameMetadata>(
             endpoint.Metadata.GetMetadata<IEndpointGroupNameMetadata>());
@@ -43,7 +45,7 @@ public sealed class MetadataTests
     }
 }
 
-[HttpService("/api/metadata", Tags = ["metadata"], GroupName = "v1")]
+[HttpService("/api/metadata", Tags = ["metadata", "extra"], GroupName = "v1")]
 public sealed class MetadataService
 {
     [HttpGet("/{id}")]

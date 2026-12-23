@@ -188,18 +188,25 @@ internal static class DynamicHttpValidation
 
     private static ObjectValidationPlan BuildPlan(Type type)
     {
+        ValidationAttribute[] typeValidationAttributes =
+            [.. type.GetCustomAttributes<ValidationAttribute>(inherit: true)];
         bool hasDirectValidation =
             typeof(IValidatableObject).IsAssignableFrom(type) ||
-            type.GetCustomAttributes<ValidationAttribute>(inherit: true).Any();
+            typeValidationAttributes.Length > 0;
 
+        List<PropertyValidationPlan> validatedProperties = [];
         List<ValidationPropertyPlan> properties = [];
 
         foreach (PropertyInfo property in GetValidationProperties(type))
         {
-            if (!hasDirectValidation &&
-                property.GetCustomAttributes<ValidationAttribute>(true).Any())
+            ValidationAttribute[] propertyValidationAttributes =
+                [.. property.GetCustomAttributes<ValidationAttribute>(true)];
+
+            if (propertyValidationAttributes.Length > 0)
             {
                 hasDirectValidation = true;
+                validatedProperties.Add(new PropertyValidationPlan(property,
+                    propertyValidationAttributes));
             }
 
             Type propertyType = Unwrap(property.PropertyType);
@@ -224,7 +231,8 @@ internal static class DynamicHttpValidation
             }
         }
 
-        return new ObjectValidationPlan(type, hasDirectValidation, properties);
+        return new ObjectValidationPlan(type, hasDirectValidation, typeValidationAttributes,
+            validatedProperties, properties);
     }
 
     private static bool ComputeRequires(Type root)
@@ -297,9 +305,7 @@ internal static class DynamicHttpValidation
         if (plan.HasDirectValidation)
         {
             List<ValidationResult> nodeResults = [];
-            var context = new ValidationContext(value, services, items: null);
-
-            Validator.TryValidateObject(value, context, nodeResults, validateAllProperties: true);
+            ValidateDirect(value, plan, services, nodeResults);
 
             foreach (ValidationResult result in nodeResults)
             {
@@ -368,6 +374,70 @@ internal static class DynamicHttpValidation
                 }
 
                 index++;
+            }
+        }
+    }
+
+    private static void ValidateDirect(object value, ObjectValidationPlan plan,
+        IServiceProvider services, List<ValidationResult> results)
+    {
+        foreach (PropertyValidationPlan validatedProperty in plan.ValidatedProperties)
+        {
+            object? propertyValue;
+
+            try
+            {
+                propertyValue = validatedProperty.Property.GetValue(value);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
+            {
+                // A property getter is application code. Skip only that property; validation of
+                // the remaining properties and metadata must still run.
+                continue;
+            }
+
+            var propertyContext = new ValidationContext(value, services, items: null)
+            {
+                MemberName = validatedProperty.Property.Name,
+                DisplayName = validatedProperty.Property.Name
+            };
+
+            Validator.TryValidateValue(propertyValue, propertyContext, results,
+                validatedProperty.ValidationAttributes);
+        }
+
+        // DataAnnotations stops after the first validation stage that produces errors:
+        // properties first, then type-level attributes, then IValidatableObject.
+        if (results.Count > 0)
+        {
+            return;
+        }
+
+        var context = new ValidationContext(value, services, items: null);
+
+        if (plan.TypeValidationAttributes.Count > 0)
+        {
+            Validator.TryValidateValue(value, context, results, plan.TypeValidationAttributes);
+
+            if (results.Count > 0)
+            {
+                return;
+            }
+        }
+
+        if (value is IValidatableObject validatable)
+        {
+            IEnumerable<ValidationResult>? validatableResults = validatable.Validate(context);
+
+            if (validatableResults is not null)
+            {
+                foreach (ValidationResult result in validatableResults)
+                {
+                    if (result != ValidationResult.Success)
+                    {
+                        results.Add(result);
+                    }
+                }
             }
         }
     }
@@ -555,7 +625,12 @@ internal static class DynamicHttpValidation
 
     private sealed record ObjectValidationPlan(Type Type,
         bool HasDirectValidation,
+        IReadOnlyList<ValidationAttribute> TypeValidationAttributes,
+        IReadOnlyList<PropertyValidationPlan> ValidatedProperties,
         IReadOnlyList<ValidationPropertyPlan> Properties);
+
+    private sealed record PropertyValidationPlan(PropertyInfo Property,
+        IReadOnlyList<ValidationAttribute> ValidationAttributes);
 
     private sealed record ValidationPropertyPlan(PropertyInfo Property,
         bool IsEnumerable,

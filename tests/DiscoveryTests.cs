@@ -353,8 +353,8 @@ public sealed class DiscoveryTests
     {
         EndpointDefinition[] endpoints =
         [
-            CreateEndpoint("/api/{id:int}"),
-            CreateEndpoint("/api/{id:guid}")
+            CreateEndpoint("/api/{id:bool}"),
+            CreateEndpoint("/api/{id:int}")
         ];
 
         DynamicHttpDiscovery.ValidateConflicts(endpoints);
@@ -697,6 +697,9 @@ public sealed class DiscoveryTests
     [InlineData("/api/{id:int}", "/api/{id:datetime}")]
     [InlineData("/api/{id:alpha}", "/api/{id:datetime}")]
     [InlineData("/api/{id:bool}", "/api/{id:alpha}")]
+    [InlineData("/api/{id:int}", "/api/{id:guid}")]
+    [InlineData("/api/{id:long}", "/api/{id:guid}")]
+    [InlineData("/api/{id:min(1)}", "/api/{id:guid}")]
     [InlineData("/api/{id:double}", "/api/{id:guid}")]
     [InlineData("/api/{id:float}", "/api/{id:guid}")]
     [InlineData("/api/{id:decimal}", "/api/{id:guid}")]
@@ -713,15 +716,13 @@ public sealed class DiscoveryTests
             DynamicHttpDiscovery.ValidateConflicts(endpoints));
     }
 
-    [Theory]
-    [InlineData("/api/{id:int}", "/api/{id:guid}")]
-    [InlineData("/api/{id:bool}", "/api/{id:int}")]
-    public void Disjoint_constraint_families_do_not_conflict(string left, string right)
+    [Fact]
+    public void Disjoint_constraint_families_do_not_conflict()
     {
         EndpointDefinition[] endpoints =
         [
-            CreateEndpoint(left),
-            CreateEndpoint(right)
+            CreateEndpoint("/api/{id:bool}"),
+            CreateEndpoint("/api/{id:int}")
         ];
 
         DynamicHttpDiscovery.ValidateConflicts(endpoints);
