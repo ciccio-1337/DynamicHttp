@@ -10,6 +10,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DynamicHttp.Tests", "tests\
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DynamicHttp.Tests.Fixtures", "tests\DynamicHttp.Tests.Fixtures\DynamicHttp.Tests.Fixtures.csproj", "{5C66DA5A-9C17-411D-B0BB-2B080D0E18D4}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DynamicHttp.Tests.ReviewFixtures", "tests\DynamicHttp.Tests.ReviewFixtures\DynamicHttp.Tests.ReviewFixtures.csproj", "{01822B29-F0B6-4914-8FA6-3CE6673FBC59}"
+EndProject
 Global
     GlobalSection(SolutionConfigurationPlatforms) = preSolution
         Debug|Any CPU = Debug|Any CPU
@@ -29,8 +31,12 @@ Global
         {33333333-3333-3333-3333-333333333333}.Release|Any CPU.ActiveCfg = Release|Any CPU
         {33333333-3333-3333-3333-333333333333}.Release|Any CPU.Build.0 = Release|Any CPU
         {5C66DA5A-9C17-411D-B0BB-2B080D0E18D4}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+        {01822B29-F0B6-4914-8FA6-3CE6673FBC59}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
         {5C66DA5A-9C17-411D-B0BB-2B080D0E18D4}.Debug|Any CPU.Build.0 = Debug|Any CPU
+        {01822B29-F0B6-4914-8FA6-3CE6673FBC59}.Debug|Any CPU.Build.0 = Debug|Any CPU
         {5C66DA5A-9C17-411D-B0BB-2B080D0E18D4}.Release|Any CPU.ActiveCfg = Release|Any CPU
+        {01822B29-F0B6-4914-8FA6-3CE6673FBC59}.Release|Any CPU.ActiveCfg = Release|Any CPU
         {5C66DA5A-9C17-411D-B0BB-2B080D0E18D4}.Release|Any CPU.Build.0 = Release|Any CPU
+        {01822B29-F0B6-4914-8FA6-3CE6673FBC59}.Release|Any CPU.Build.0 = Release|Any CPU
     EndGlobalSection
 EndGlobal

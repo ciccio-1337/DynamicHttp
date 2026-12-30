@@ -66,6 +66,13 @@ public class BadRequestHttpException : HttpException
     public override string? Type => "https://httpstatuses.com/400";
 }
 
+/// <summary>A 400 whose ProblemDetails also carries an <c>errors</c> dictionary.</summary>
+public class ValidationHttpException(string detail, IDictionary<string, string[]> errors)
+    : BadRequestHttpException(detail)
+{
+    public IDictionary<string, string[]> Errors { get; } = errors;
+}
+
 public class PayloadTooLargeHttpException : HttpException
 {
     public PayloadTooLargeHttpException(string detail) : base(detail) { }
@@ -79,9 +86,31 @@ public class PayloadTooLargeHttpException : HttpException
 public sealed class DynamicHttpExceptionHandler(RequestDelegate next, ILogger<DynamicHttpExceptionHandler> logger)
 {
     internal const string LoggedExceptionItemKey = "DynamicHttp.ExceptionLogged";
+    internal const string PipelineItemKey = "DynamicHttp.ExceptionHandlerActive";
+
+    /// <summary>Maps a controlled 4xx exception to its ProblemDetails response.</summary>
+    internal static IResult ToProblem(HttpContext context, Exception exception)
+    {
+        var typed = exception as IHttpException;
+        int status = typed?.StatusCode ?? ((BadHttpRequestException)exception).StatusCode;
+        var extensions = new Dictionary<string, object?> { ["traceId"] = context.TraceIdentifier };
+
+        if (exception is ValidationHttpException validation)
+        {
+            extensions["errors"] = validation.Errors;
+        }
+
+        return Results.Problem(statusCode: status,
+            title: typed?.Title ?? TitleFor(status),
+            detail: typed?.Detail,
+            type: typed?.Type,
+            extensions: extensions);
+    }
 
     public async Task InvokeAsync(HttpContext context)
     {
+        context.Items[PipelineItemKey] = true;
+
         try
         {
             await next(context);
@@ -100,8 +129,6 @@ public sealed class DynamicHttpExceptionHandler(RequestDelegate next, ILogger<Dy
             IHttpException? typed = exception as IHttpException;
             int statusCode;
             string title;
-            string? detail;
-            string? type;
 
             // Prefer the route template over the concrete request path: paths can contain
             // tokens, PII or other attacker-controlled values. Method and trace id are
@@ -114,8 +141,6 @@ public sealed class DynamicHttpExceptionHandler(RequestDelegate next, ILogger<Dy
             {
                 statusCode = typed.StatusCode;
                 title = typed.Title;
-                detail = typed.Detail;
-                type = typed.Type;
 
                 // Log a stable message only: exception messages can contain attacker-controlled
                 // values (log injection) or sensitive data copied from the request.
@@ -131,8 +156,6 @@ public sealed class DynamicHttpExceptionHandler(RequestDelegate next, ILogger<Dy
                 // client errors. Never echo their message, which may contain internals.
                 statusCode = badRequest.StatusCode;
                 title = TitleFor(statusCode);
-                detail = null;
-                type = null;
 
                 logger.LogInformation(
                     "DynamicHttp request failed for {Method} {Path} with status code {StatusCode}",
@@ -144,8 +167,6 @@ public sealed class DynamicHttpExceptionHandler(RequestDelegate next, ILogger<Dy
             {
                 statusCode = StatusCodes.Status500InternalServerError;
                 title = "An unexpected error occurred.";
-                detail = null;
-                type = null;
 
                 if (!context.Items.ContainsKey(LoggedExceptionItemKey))
                 {
@@ -176,14 +197,12 @@ public sealed class DynamicHttpExceptionHandler(RequestDelegate next, ILogger<Dy
                 throw;
             }
 
-            await Results.Problem(statusCode: statusCode,
-                title: title,
-                detail: detail,
-                type: type,
-                extensions: new Dictionary<string, object?>
-                {
-                    ["traceId"] = context.TraceIdentifier
-                }).ExecuteAsync(context);
+            IResult problem = exception is IHttpException or BadHttpRequestException
+                ? ToProblem(context, exception)
+                : Results.Problem(statusCode: statusCode, title: title,
+                    extensions: new Dictionary<string, object?> { ["traceId"] = context.TraceIdentifier });
+
+            await problem.ExecuteAsync(context);
         }
     }
 

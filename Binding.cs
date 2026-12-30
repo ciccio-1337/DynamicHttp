@@ -1,11 +1,15 @@
 using System.Collections;
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
 using System.Globalization;
+using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Primitives;
+using Microsoft.Net.Http.Headers;
 
 namespace DynamicHttp;
 
@@ -55,7 +59,8 @@ internal static class DynamicHttpBinding
 
             if (!Validator.TryValidateValue(value, context, results, definition.ValidationAttributes))
             {
-                throw new BadRequestHttpException(FormatErrors(definition.Name, results));
+                throw new ValidationHttpException(FormatErrors(definition.Name, results),
+                    ToErrors(definition.Name, results));
             }
         }
 
@@ -69,9 +74,26 @@ internal static class DynamicHttpBinding
 
         if (objectResults.Count > 0)
         {
-            throw new BadRequestHttpException(FormatErrors(definition.Name, objectResults, truncated));
+            throw new ValidationHttpException(FormatErrors(definition.Name, objectResults, truncated),
+                ToErrors(definition.Name, objectResults));
         }
     }
+
+    private static Dictionary<string, string[]> ToErrors(string parameterName,
+        IEnumerable<ValidationResult> results) =>
+        results
+            .Where(result => !string.IsNullOrWhiteSpace(result.ErrorMessage))
+            .Take(MaxReportedErrors)
+            .GroupBy(result => result.MemberNames
+                .FirstOrDefault(name => !string.IsNullOrWhiteSpace(name)) ?? parameterName)
+            .ToDictionary(group => group.Key, group => group
+                .Select(result => TruncateErrorMessage(result.ErrorMessage!))
+                .ToArray());
+
+    private static string TruncateErrorMessage(string message) =>
+        message.Length <= MaxReportedErrorLength
+            ? message
+            : message[..MaxReportedErrorLength] + "…";
 
     private static string FormatErrors(string parameterName, IEnumerable<ValidationResult> results,
         bool truncated = false)
@@ -119,6 +141,14 @@ internal static class DynamicHttpBinding
         if (context.Request.ContentLength is 0)
         {
             throw new BadRequestHttpException($"Parameter '{definition.Name}' requires a non-empty request body.");
+        }
+
+        // ReadFromJsonAsync throws InvalidOperationException (a 500) for an unknown charset.
+        // Check it here rather than catching that type, which would also hide converter bugs.
+        if (MediaTypeHeaderValue.TryParse(context.Request.ContentType, out var mediaType) &&
+            mediaType.Charset.HasValue && !IsKnownCharset(HeaderUtilities.RemoveQuotes(mediaType.Charset).ToString()))
+        {
+            throw new BadRequestHttpException($"Parameter '{definition.Name}' uses an unsupported request charset.");
         }
 
         object? body;
@@ -252,6 +282,48 @@ internal static class DynamicHttpBinding
         return false;
     }
 
+    private static bool IsKnownCharset(string charset)
+    {
+        try
+        {
+            _ = Encoding.GetEncoding(charset);
+            return true;
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private delegate bool Parser(string value, out object? result);
+
+    private static readonly ConcurrentDictionary<Type, Parser?> Parsers = new();
+
+    // Types Convert.ChangeType cannot produce (DateOnly, TimeSpan, Half, custom IParsable<T>).
+    private static Parser? GetParser(Type type) => Parsers.GetOrAdd(type, static target =>
+    {
+        if (typeof(IConvertible).IsAssignableFrom(target) ||
+            !target.GetInterfaces().Any(i => i.IsGenericType &&
+                i.GetGenericTypeDefinition() == typeof(IParsable<>) &&
+                i.GenericTypeArguments[0] == target))
+        {
+            return null;
+        }
+
+        return (Parser)typeof(DynamicHttpBinding)
+            .GetMethod(nameof(CreateParser), BindingFlags.NonPublic | BindingFlags.Static)!
+            .MakeGenericMethod(target)
+            .Invoke(null, null)!;
+    });
+
+    private static Parser CreateParser<T>() where T : IParsable<T> =>
+        static (string value, out object? result) =>
+        {
+            bool parsed = T.TryParse(value, CultureInfo.InvariantCulture, out T? typed);
+            result = typed;
+            return parsed;
+        };
+
     private static object? ConvertValue(object? value, ParameterDefinition definition)
     {
         Type type = definition.ParameterType;
@@ -297,6 +369,25 @@ internal static class DynamicHttpBinding
         if (target.IsInstanceOfType(value))
         {
             return value;
+        }
+
+        // Convert.ChangeType would turn "...Z" into server-local time.
+        if (target == typeof(DateTime) && value is string dateText)
+        {
+            return DateTime.TryParse(dateText, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AllowWhiteSpaces, out DateTime date)
+                ? date
+                : throw new BadRequestHttpException($"The value for parameter '{definition.Name}' is not valid.");
+        }
+
+        if (value is string text && GetParser(target) is { } parser)
+        {
+            if (!parser(text, out object? result) || (result is null && !definition.IsNullable))
+            {
+                throw new BadRequestHttpException($"The value for parameter '{definition.Name}' is not valid.");
+            }
+
+            return result;
         }
 
         if (target.IsEnum)

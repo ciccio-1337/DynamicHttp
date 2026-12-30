@@ -20,4 +20,9 @@ jobs:
       - run: dotnet restore
       - run: dotnet build --configuration Release --no-restore
       - run: dotnet test --configuration Release --no-build
-      - run: dotnet list package --vulnerable --include-transitive
+      - name: Fail on vulnerable packages
+        shell: bash
+        run: |
+          set -eo pipefail
+          dotnet list package --vulnerable --include-transitive | tee vulnerabilities.txt
+          ! grep -q "has the following vulnerable packages" vulnerabilities.txt

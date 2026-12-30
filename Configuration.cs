@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using Microsoft.AspNetCore.Mvc.ApiExplorer;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
@@ -166,6 +167,8 @@ public static class DynamicHttpServiceCollectionExtensions
         }
 
         services.TryAddSingleton<DynamicHttpRegistry>();
+        services.TryAddEnumerable(ServiceDescriptor
+            .Transient<IApiDescriptionProvider, DynamicHttpApiDescriptionProvider>());
         RegisterDiscoveredServices(services, existing);
 
         return services;

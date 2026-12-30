@@ -165,7 +165,10 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                         // Enforce authorization first: a rejected request must not parse a body or
                         // consume an antiforgery token. This makes authorization fail closed even
                         // when the application forgot app.UseAuthorization().
-                        if (!await AuthorizeAsync(context))
+                        // UseAuthorization() has already evaluated (and enforced) the policy for this
+                        // endpoint: running it again would execute every handler twice.
+                        if (!context.Items.ContainsKey(AuthorizationMiddlewareInvokedKey) &&
+                            !await AuthorizeAsync(context))
                         {
                             return Results.Empty;
                         }
@@ -178,8 +181,10 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                         // such as GET: the developer deliberately opted in. The option only infers
                         // the requirement for methods that can change state.
                         if (definition.RequireAntiforgery ||
-                            (requireAntiforgeryByDefault &&
-                                !IsSafeMethod(definition.HttpMethod)))
+                            (!IsSafeMethod(definition.HttpMethod) &&
+                                (requireAntiforgeryByDefault ||
+                                    (!registry.RequireAntiforgeryByDefaultSet &&
+                                        await UsesCookieSchemeAsync(context)))))
                         {
                             await ValidateAntiforgeryAsync(context);
                         }
@@ -232,6 +237,15 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
 
                         throw;
                     }
+                    // Without UseDynamicHttpExceptionHandling() a controlled 4xx would otherwise
+                    // surface as a 500. With the middleware, it keeps owning these exceptions.
+                    catch (Exception exception) when (
+                        (exception is IHttpException || exception is BadHttpRequestException) &&
+                        !context.Response.HasStarted &&
+                        !context.Items.ContainsKey(DynamicHttpExceptionHandler.PipelineItemKey))
+                    {
+                        return DynamicHttpExceptionHandler.ToProblem(context, exception);
+                    }
                     finally
                     {
                         if (stopwatch is not null)
@@ -243,6 +257,8 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
                         }
                     }
                 });
+
+            route.WithMetadata(definition);
 
             if (definition.AllowAnonymous)
             {
@@ -329,6 +345,39 @@ public static class DynamicHttpEndpointRouteBuilderExtensions
         }
 
         await ChallengeOrForbidAsync(context, policy, result.Forbidden);
+
+        return false;
+    }
+
+    // Set by AuthorizationMiddleware when it ran with a selected endpoint (EndpointMiddleware
+    // relies on the same key). It is absent when UseAuthorization() is missing or precedes routing.
+    private const string AuthorizationMiddlewareInvokedKey = "__AuthorizationMiddlewareWithEndpointInvoked";
+
+    /// <summary>True when the endpoint's own policy authenticates with a cookie scheme.</summary>
+    private static async Task<bool> UsesCookieSchemeAsync(HttpContext context)
+    {
+        Endpoint? endpoint = context.GetEndpoint();
+        IAuthenticationSchemeProvider? schemes =
+            context.RequestServices.GetService<IAuthenticationSchemeProvider>();
+
+        if (schemes is null || endpoint is null ||
+            endpoint.Metadata.GetMetadata<IAllowAnonymous>() is not null)
+        {
+            return false;
+        }
+
+        AuthorizationPolicy? policy = await GetPolicyAsync(context.RequestServices, endpoint);
+
+        foreach (string name in policy?.AuthenticationSchemes ?? [])
+        {
+            AuthenticationScheme? scheme = await schemes.GetSchemeAsync(name);
+
+            if (scheme is not null &&
+                typeof(CookieAuthenticationHandler).IsAssignableFrom(scheme.HandlerType))
+            {
+                return true;
+            }
+        }
 
         return false;
     }
